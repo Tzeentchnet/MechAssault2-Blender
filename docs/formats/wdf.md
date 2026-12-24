@@ -26,7 +26,7 @@ Header:
 | Word | Meaning |
 | --- | --- |
 | 0 | `0xFF002F00` |
-| 1–4 | Unknown (the test fixtures write `1, 0, object count, 0`; the importer does not read them) |
+| 1–4 | Unknown, and not read by the importer. Word 1 is `2` in most retail files. None is a reliable object count |
 
 There is no padding between records. Reject a property count that could not fit in the remaining bytes.
 
@@ -40,7 +40,7 @@ def wdf_key(name: str) -> int:
 
 That is standard CRC-32 (reflected, polynomial `0xEDB88320`, initial value `0xFFFFFFFF`) **without the final XOR**. Names are case-sensitive and may contain spaces (`"TerrainHeight Field"`, `"Damage Level Min"`).
 
-The hash cannot be reversed, so names are recovered by hashing candidate strings. [formats/wdf.py](../../io_scene_mechassault2/formats/wdf.py) has a table of about 200 known class and property names (`_BASE_KNOWN_NAMES`), plus the generated `cultureBF<0–15><Name|Shift|NBits|Mask|Color0>` family. One key whose name is not known is used anyway: `0x89FB5118`, the culture map blob on `MATerrainInfo`.
+The hash cannot be reversed, so names are recovered by hashing candidate strings. [formats/wdf.py](../../io_scene_mechassault2/formats/wdf.py) has a table of about 225 known class and property names (`_BASE_KNOWN_NAMES`), plus the generated `cultureBF<0–15><Name|Shift|NBits|Mask|Color0>` family. One key whose name is not known is used anyway: `0x89FB5118`, the culture map blob on `MATerrainInfo`.
 
 ## Property types
 

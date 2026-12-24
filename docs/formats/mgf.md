@@ -3,7 +3,7 @@
 **Files:** `*.mgf`, MechAssault 2 (v4) and MechAssault (v3)
 **Reference:** [formats/mgf.py](../../io_scene_mechassault2/formats/mgf.py)
 
-An MGF is a flat package of files with a directory tree and a string table. MA2 ships both plain archives and zlib block-compressed ones. Inside, every offset uses the **logical** (uncompressed) address space.
+An MGF is a flat package of files with a directory tree and a string table. MA2 ships both plain archives and zlib block-compressed ones; on the retail disc only `movies.mgf` and `text.mgf` are plain. Inside, every offset uses the **logical** (uncompressed) address space.
 
 ## Detecting the wrapper
 
@@ -91,7 +91,7 @@ All lookups the importer makes (from models, maps and templates) follow these ru
 
 - Convert `\` to `/`, drop empty and `.` segments, resolve `..`, and remove any leading `/`.
 - Compare paths case-insensitively. Report the archive's own spelling (the "canonical" path).
-- A reference inside a file is relative to **that file's folder**; a leading `/` or `\` means the archive root.
+- A reference inside a file is relative to **that file's folder**; a leading `/` or `\` means the archive root. An [animation clip](gr2.md#anm-animation-sets) path that does not exist there is retried from the archive root.
 - Model references fall back, in order, to `<stem>_low.<ext>`, then the other model extension (`.node` ↔ `.mgmodel`), then its `_low` variant.
 - Texture references that do not resolve are retried from the first `texture_dump/` or `envmaps/` component in the path.
 
@@ -100,7 +100,7 @@ All lookups the importer makes (from models, maps and templates) follow these ru
 Asset references cross archives, so a tool needs every MGF open at once with a defined priority (the first archive that holds a path wins):
 
 1. The map's own resource archive, when loading a map.
-2. `Base*.mgf`
+2. `Base*.mgf` (none on the retail MA2 disc)
 3. `common.mgf`, `Templates.mgf`
 4. Every other `*.mgf`, sorted by name.
 

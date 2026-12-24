@@ -28,6 +28,8 @@ Swap Y and Z. The swap is a reflection (determinant −1), which converts left-h
 | UVs | `v → 1 − v` |
 | 4×4 transforms | Transpose row-vector `M` into column-vector form, then `C · M · C`, with `C` the Y/Z swap matrix |
 | Quaternions `(x, y, z, w)` | `(w, −x, −z, −y)` (w first, as in Blender) |
+| Spot light direction | MA2 spots shine along their node's local `−Y`, which becomes local `−Z`, Blender's own spot direction |
+| Environment cubemaps | Look up MA2 direction `(x, z, y)` for the Blender direction `(x, y, z)` |
 | Map entity placement | Build `T · Ry(heading) · Rx(pitch) · Rz(roll) · S` in MA2 space ([Maps](formats/maps.md#orientation)), then `C · M · C` |
 
 `C · M · C` keeps rotations as proper rotations, so no negative scale ends up in object transforms.

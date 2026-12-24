@@ -9,11 +9,11 @@ MGIc is a chunked binary container. Despite the `.tif` extension, MA2 textures a
 
 | Offset | Type | Meaning |
 | --- | --- | --- |
-| `0x00` | `u32` | Unknown |
+| `0x00` | `u32` | `0x00010000` in every retail file sampled; possibly a version |
 | `0x04` | `char[4]` | `"MGIc"` |
-| `0x08` | `u32` | Unknown |
+| `0x08` | `u32` | Total file length in bytes (not read) |
 | `0x0C` | `u32` | Section count (textures read this; geometry does not need it) |
-| `0x10` | `u8[16]` | Unknown |
+| `0x10` | `u8[16]` | Zero |
 
 ## Sections
 

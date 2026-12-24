@@ -32,21 +32,21 @@ Value conventions:
 The root element's direct children are of three kinds, in any order:
 
 ```xml
-<root>
+<xmlres>
   <material_base name="hull" diffuse="255,255,255" ...>
-    <basetexture filename="hull.tif" tiling="u_mirror"/>
+    <basetexture filename="hull.tif" tiling="U_MIRROR | V_WRAP"/>
   </material_base>
-  <meshxml name="hull_mesh" vertices="hull_v" indices="hull_i" material="hull" type="indexedstrip"/>
+  <meshxml name="hull_mesh" vertices="hull_v" indices="hull_i" material="hull" type="IndexedStrip"/>
   <node_xxx name="root" position="0 0 0" rot_axis="1 0 0" rot_angle="0" scale="1 1 1">
     <mesh name="hull_mesh"/>
     <children>
       <node_xxx .../>
     </children>
   </node_xxx>
-</root>
+</xmlres>
 ```
 
-(The element and attribute names are real; the values are illustrative.)
+(The element and attribute names are real, except `node_xxx`, which stands for any [node type](#special-node-types); the values are illustrative.)
 
 ## Materials
 
@@ -70,14 +70,31 @@ Any root child whose tag starts with `material` defines a material. **The tag is
 | `colorshift0_color`, `colorshift1_color` | `0,0,0` | Team/camo colour-shift colours |
 | `colorshift1_diffuse` | `false` | Colour-shift 1 also replaces diffuse |
 | `colorshift0_bloom`, `colorshift1_bloom`, `specular_bloom` | `-1` | Bloom amounts (`-1` = unset) |
-| `blend` / `detail_blend` | | Detail texture blend mode |
-| `blend_level` / `detail_blend_level` | `-1` | Detail blend amount |
+| `blend` / `detail_blend` | | [Detail texture blend mode](#detail-textures) |
+| `blend_level` / `detail_blend_level` | `-1` | Detail blend amount, 0–1 |
 | `deep_color`, `shallow_color` | `0,0,0` | Water only (tag contains `water`) |
 | `fresnel_min`, `fresnel_max` | `0.77`, `1.0` | Water only |
 
 ### Texture slots
 
-Each child element of a material with a `filename` attribute is a texture. **The child tag is the slot**: `basetexture` (diffuse), `detailtexture`, `multitexture` (packed masks in `material_complex`), `wavetexture`, `uniquetexture`, and others. `tiling` holds flags such as `u_mirror` and `v_mirror`. A missing file may be an [animated frame sequence](mgic-texture.md#animated-textures).
+Each child element of a material with a `filename` attribute is a texture. **The child tag is the slot**: `basetexture` (diffuse), `detailtexture`, `multitexture` (packed masks in `material_complex`), `cubetexture` or `reflectiontexture` (environment map), `wavetexture`, `distortiontexture`, `uniquetexture`, and `colorbank0`–`colorbank3` (not read).
+
+`tiling` gives one mode per axis, as in `U_WRAP | V_WRAP`. Each is `WRAP`, `MIRROR` or, in [`.mat`](maxport-text.md#mat) files, `CLAMP`. The two axes can differ: `U_MIRROR | V_WRAP` is the most common form of mirroring, and many meshes rely on it with UVs well outside 0–1. Slots of one material can differ too.
+
+A missing file may be an [animated frame sequence](mgic-texture.md#animated-textures).
+
+### Detail textures
+
+`detailtexture` is sampled with the mesh's second UV set and combined with the base colour by `blend`, scaled by `blend_level`:
+
+| Mode | Result at full level |
+| --- | --- |
+| `modulate` | base × detail |
+| `modulate2x` | 2 × base × detail, so mid grey leaves the base unchanged |
+| `additive2x` | base + 2 × detail (one retail material) |
+| `alphablend` | detail replaces base |
+
+The factor of 2 applies to display-space values. The importer works in linear light and uses 2^2.2 ≈ 4.6 instead. The `2x` modes are read from their names, which match Direct3D's `MODULATE2X`, and have not been compared with the running game.
 
 ### Alpha mode
 
@@ -97,7 +114,7 @@ Declares a mesh once so nodes can instance it.
 | `vertices` | Sub-entry name of the `VERS` file: read `<this file>{<vertices>}` |
 | `indices` | Sub-entry name of the `INDX` file: read `<this file>{<indices>}` |
 | `material` | Material name |
-| `type` | `indexedstrip` for strips, anything else for a triangle list |
+| `type` | `IndexedStrip` for strips, `IndexedList` (or anything else) for a triangle list |
 
 ## Nodes
 
@@ -119,10 +136,11 @@ Node children:
 | Element | Meaning |
 | --- | --- |
 | `<mesh name="...">` | Instance a `meshxml` at this node |
-| `<shadow_mesh name="...">` | Shadow-volume mesh; normally not displayed |
+| `<shadow_mesh name="...">` | Shadow-volume mesh; normally not displayed (the importer skips it unless asked, then imports it hidden) |
 | `<children>` | Child nodes |
 | `<bone name>`, `<bone_name>`, `<skin_bone>` | Skin bone list entry (attribute `name` or `bone`) |
 | `<bones>` / `<bone_list>` | Wrapper whose children each carry a `name` |
+| `<shadow_bone>`, `<bounding_volume>`, `<expression_list>` | Present in retail files; not read |
 
 ### Local matrix
 
@@ -139,6 +157,8 @@ See [Coordinate systems](../coordinates.md) for converting this to other convent
 
 ### Special node types
 
+Most nodes are `node_generic` (groups, joints and hardpoints), `node_3dobject` (meshes) or `node_skinned` (skinned meshes). `node_facing` is a billboard, which the importer leaves as authored. The others carry extra data:
+
 | Tag | Meaning |
 | --- | --- |
 | `node_switch_lod` | Level-of-detail switch: child *k* (counting `node_` children only) is LOD *k*. LOD 0 is full detail; the importer hides LOD > 0 by default. |
@@ -153,13 +173,18 @@ A skinned mesh's vertex bone indices point into its node's bone list. Bone names
 
 | Attribute | Meaning |
 | --- | --- |
-| `light_type` | `spot` or point (anything else) |
+| `light_type` | `point`, `spot` or `fake` |
+| `light_on` | `yes` / `no`; always `yes` in retail files |
 | `light_color` | 0–255 RGB |
 | `light_inner_radius`, `light_outer_radius` | Falloff radii |
-| `light_inner_angle`, `light_outer_angle` | Spot cone angles |
+| `light_inner_angle`, `light_outer_angle` | Spot cone angles in degrees; the importer takes them as half-angles, measured from the axis (not checked) |
 | `light_priority` | Integer priority |
 
-An optional `<lightmap>` child adds `min_height`, `max_height`, `min_radius`, `max_radius`, `min_color` and `max_color`.
+An optional `<lightmap>` child makes the light brighten the terrain light map beneath it. It adds `min_height`, `max_height`, `min_radius`, `max_radius`, `min_color` and `max_color`.
+
+- **Spots shine along the node's local `−Y`.** On the angled searchlight (`Env_Searchlight_Blue_Lg_Angled`), that axis passes exactly through the `pin_light` node placed at the far end of the beam.
+- **`fake` lights** (24 of the 404 on the disc) all have an outer radius of 1 and a `<lightmap>` child, and most are named `pin_light` or `fake_pin_light`. They appear to exist only for their pool on the light map and not to light models, so the importer brings them in hidden.
+- Lights are nodes, so `turned_on` and [MTB rules](mtb.md) apply. MTB rules turn off more than a quarter of them in the undamaged state, such as a character's `fire_state_light`.
 
 ## Companion files
 

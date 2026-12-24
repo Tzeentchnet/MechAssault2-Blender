@@ -94,11 +94,11 @@ If the `"rgb "` payload is at least 4 bytes longer than `nclr * 4`, the entries 
 
 ## Cubemaps
 
-Six faces are stored as six frames in the order **+X, −X, +Y, −Y, +Z, −Z** in MA2 (left-handed, Y-up) space. The importer projects them to an equirectangular map for Blender's world shader.
+Six faces are stored as six frames in the order **+X, −X, +Y, −Y, +Z, −Z** in MA2 (left-handed, Y-up) space. Texels within a face follow the usual Direct3D layout. The importer projects them to an equirectangular map for Blender's Environment Texture node, whose column for direction `(x, y, z)` is `u = 0.5 − atan2(y, x) / 2π`. Note the sign: with it reversed, the `+Z` and `−Z` faces trade places.
 
 ## Animated textures
 
-Material references sometimes name a texture that does not exist because it is a frame sequence. If `name.tif` is missing, look for `name 01.tif`, `name 02.tif`, … (space, two-digit counter, from 01) and use them as frames.
+Material references sometimes name a texture that does not exist because it is a frame sequence. If `name.tif` is missing, look for `name 01.tif`, `name 02.tif`, … (space, two-digit counter, from 01) and use them as frames. The importer shows only the first.
 
 ## Alpha handling
 

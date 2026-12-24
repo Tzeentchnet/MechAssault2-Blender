@@ -65,7 +65,7 @@ def unpack_norm3(p):
 
 ### UVs
 
-UV origin is top-left (matching [texture rows](mgic-texture.md#images-are-stored-top-row-first)); flip V (`1 - v`) for bottom-left tools. Values outside 0–1 tile.
+UV origin is top-left (matching [texture rows](mgic-texture.md#images-are-stored-top-row-first)); flip V (`1 - v`) for bottom-left tools. Values outside 0–1 wrap, mirror or clamp as the material's [`tiling`](mgmodel.md#texture-slots) says.
 
 ### Skin weights
 

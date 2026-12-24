@@ -2,20 +2,20 @@
 
 These pages describe the **MechAssault 2: Lone Wolf** (Xbox) data formats that the `io_scene_mechassault2` Blender extension reads. They are written for people building their own tools (viewers, extractors, converters, mod tools), so they explain what is in the files and how to interpret it, not how to drive Blender.
 
-Each page notes what the importer actually relies on. Fields marked *unknown* or *not read* are ones the importer skips; treat any meaning given for them as a guess.
+Each page notes what the importer actually relies on. Fields marked *unknown* or *not read* are ones the importer skips; treat any meaning given for them as a guess. Counts and "retail" remarks come from surveying one MechAssault 2: Lone Wolf (World) disc image: every text, XML, `.wdf`, `.mtb` and `.gr2` file, and a sample of the textures and geometry.
 
 ## Contents
 
 | Page | Covers |
 | --- | --- |
-| [Features](features.md) | What the Blender extension imports (moved from the top-level README) |
+| [Features](features.md) | What the Blender extension imports |
 | [Xbox disc images (XDVDFS)](formats/xiso.md) | `.iso` / `.xiso.iso` game partition and directory tree |
 | [MGF archives](formats/mgf.md) | `.mgf` v3 (MA1) and v4 (MA2), zlib block compression, lookup priority |
 | [MGIc container](formats/mgic.md) | The chunked binary container shared by textures and geometry |
 | [MGIc textures](formats/mgic-texture.md) | `.tif` pictures: pixel formats, DXT, swizzle, mips, cubemaps, palettes |
 | [MGIc geometry](formats/mgic-geometry.md) | `VERS` vertex buffers and `INDX` index buffers |
 | [MGMODEL models](formats/mgmodel.md) | `.mgmodel` XML: materials, node hierarchy, meshes, lights |
-| [MAXPort text models](formats/maxport-text.md) | Legacy `.node` / `.mesh` / `.mat` INI sets and `.road` |
+| [MAXPort text models](formats/maxport-text.md) | Legacy `.node` / `.mesh` / `.mat` INI sets, `[animationN]` clip entries, and `.road` |
 | [WDF object files](formats/wdf.md) | Binary property-bag format behind `.wdf` and `.mtb` |
 | [MTB rules](formats/mtb.md) | Per-model damage visibility, state and heat-sink rules |
 | [Maps](formats/maps.md) | World `.wdf` contents: terrain, environment, sky, entities, culture scatter |

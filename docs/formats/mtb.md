@@ -29,7 +29,7 @@ For each stem ending in `_low`, also try it without the suffix.
 | `Abandoned` | 0 | Non-zero: rule applies to the abandoned state |
 | `EnableTree` | 0 | Non-zero: rule also governs the node's descendants |
 
-The percentages appear to be health remaining (100 = intact), since intact parts carry ranges that include 100. A node can have several rules. The importer shows a node if **any** of its rules has `Enable != 0`, `Abandoned == 0` and `Min ≤ 100 ≤ Max`. A node with rules that all fail is hidden, along with its whole subtree if any of them set `EnableTree`. Nodes with no rule are unaffected.
+The percentages appear to be health remaining (100 = intact), since intact parts carry ranges that include 100. A node can have several rules. The importer shows a node if **any** of its rules has `Enable != 0`, `Abandoned == 0` and `Min ≤ 100 ≤ Max`. A node with rules that all fail is hidden, along with its whole subtree if any of them set `EnableTree`. Nodes with no rule are unaffected. Rules reach [lights](mgmodel.md#node_light) as well as meshes: a light on a hidden node is off.
 
 Related classes in the known-name table that the importer does not interpret: `MAModSubObjectDiffuse`, `MAModSubObjectParticleEffect`, `MAModSubObjRotRecoil`, `MASubObjRespondShow`, `MASubObjRespondRotate`, `CSubObjectNode`, and the `Damage Level Min` / `Damage Level Max` properties.
 

@@ -99,7 +99,9 @@ Then:
 | `CorporalMTB` | | Its MTB |
 | `SkyTerrainSkyScale` | `(400, 400, 400)` | Dome scale |
 | `SkyTerrainSkyOffset` | `(0, 0, 0)` | Dome offset |
-| `SkyFogOn`, `SkyFogColor`, `SkyFogTop`, `SkyFogBottom` | | Sky fog band; the importer applies it only when both top and bottom are present |
+| `SkyFogOn`, `SkyFogColor`, `SkyFogTop`, `SkyFogBottom` | | Sky fog band; treat it as off unless both top and bottom are present |
+
+The importer reads the fog settings of the environment and the sky but does not reproduce them in Blender.
 
 ## Entities
 
@@ -138,7 +140,7 @@ M = T(pos) · Ry(heading) · Rx(pitch) · Rz(roll) · S(CorporalScale)
 | Property | Meaning |
 | --- | --- |
 | `Description` | Display name (falls back to the template's) |
-| `VisibleEntity` | `0` = hidden |
+| `VisibleEntity` | `0` = hidden, including everything under the entity's model |
 | `ShadowReceiverType` | `1` = receives shadows (roads always do) |
 | `SupportsColorShift`, `UseCustomColors`, `CustomSinglePlayerDiffuseColor` | Custom unit colour. The importer applies it only to `MATank` / `MATurret`, and ignores the default `0xFFCC0000` |
 
@@ -239,4 +241,6 @@ class GameRng:
         return a + self.next_u32() * 2.3283064365386963e-10 * (b - a)   # 2^-32
 ```
 
-The importer stops at 12,000 instances per map by default.
+Seeding 624 words per cell is slow in a scripting language, and most cells draw only once. Each seeded word is `seed * 69069^i mod 2^32`, and output *i* < 227 depends only on seeded words *i*, *i*+1 and *i*+397, so those outputs can be computed directly, and the first draw of every cell can be vectorised (`_GameRng` and `_first_draws` in [map_wdf.py](../../io_scene_mechassault2/formats/map_wdf.py)).
+
+The importer stops at the first 6,000 instances by default. They are generated type by type in the order above, so a capped import leaves out later types and the far side of the map rather than thinning evenly. Only two retail maps exceed the cap: `Mission_09A` (about 11,300) and `Mission_07` (28,900).

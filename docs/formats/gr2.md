@@ -3,7 +3,7 @@
 **Files:** `*.gr2` (skeletons and animation clips), `*.anm` (animation sets)
 **Reference:** [formats/gr2.py](../../io_scene_mechassault2/formats/gr2.py), [importers/animation_builder.py](../../io_scene_mechassault2/importers/animation_builder.py)
 
-MechAssault 2 uses RAD Game Tools' Granny 2 runtime format. A file is a set of sections joined by pointer relocations, plus a self-describing **type tree** that tells you how to read the root object. MA2 skeleton files hold `Skeletons`; clip files hold `Animations` and their `TrackGroups`.
+MechAssault 2 uses RAD Game Tools' Granny 2 runtime format. A file is a set of sections joined by pointer relocations, plus a self-describing **type tree** that tells you how to read the root object. MA2 skeleton files hold `Skeletons`; clip files hold `Animations` and their `TrackGroups`. Of the 747 `.gr2` files on the retail disc, 699 hold only a clip, 41 only a skeleton, and 7 both.
 
 Mature third-party readers of this format exist (for example the `LSLib` and `opengr2` projects). This page covers what MA2 files need.
 
@@ -118,11 +118,13 @@ Root (`granny_file_info`) members:
 
 **Skeleton:** `Name`, `LODType`, `Bones` (reference to array of bones).
 **Bone:** `Name`, `ParentIndex` (`-1` = root), `Transform` (local rest pose), `InverseWorldTransform` (`f32[16]`).
-**Animation:** `Name`, `Duration` (seconds), `TimeStep`, `Oversampling`, `DefaultLoopCount` (0 = loops forever), `Flags`, `TrackGroups`.
+**Animation:** `Name`, `Duration` (seconds), `TimeStep`, `Oversampling`, `DefaultLoopCount` (0 = loops forever by Granny's rules, but 0 in every retail file, so [the clip list](#anm-animation-sets) decides), `Flags`, `TrackGroups`.
 **Track group:** `Name`, `TransformTracks` (reference to array), `AccumulationFlags`.
 **Transform track:** `Name` (the bone it drives), `Flags`, `OrientationCurve`, `PositionCurve`, `ScaleShearCurve`.
 
-A track replaces its bone's local transform; tracks with no curve for a channel keep the rest value. Match track names to bones case-insensitively.
+A track replaces its bone's local transform. Match track names to bones case-insensitively.
+
+A track can leave out a curve. The importer then keeps the bone's rest value for that channel; the other reading, that a missing curve means identity, is also possible and rarely matters. In retail clips a curve is nearly always left out only where the rest value *is* the identity, and a constant non-identity value is written out as a curve. That leaves few exceptions (59 position, 30 rotation and 141 scale tracks), and the scale ones point both ways.
 
 ### Axis systems
 
@@ -131,6 +133,8 @@ MA2 assets were exported from 3ds Max, so `ArtToolInfo` usually says right `+X`,
 ## Curves
 
 Each curve member is either a **legacy inline curve** (`Degree`, `Knots[]`, `Controls[]` of `f32`; one knot means a constant) or a **variant reference** to a `CurveData*` struct. For variants, the codec is the name of the referenced type's first member, minus the `CurveDataHeader_` prefix. That first member is an inline header with `Format` and `Degree`.
+
+Every curve on the retail MA2 disc is a legacy inline curve of degree 0, 2 or 3. The variant codecs below are supported for files written by later Granny versions.
 
 The codec names follow the pattern `D<dim>[n][I<k>]K<knot type>C<control type>`:
 
@@ -188,13 +192,37 @@ Degree 1 is linear interpolation between keys. Degree 0 and 1 curves can be keye
 
 ### Looping
 
-For clips that loop (`DefaultLoopCount` 0, and the importer also requires every curve to end within 0.1 of where it starts), the exporter keys frames 0…N inclusive, so the last knot (at `Duration`) duplicates the first. To evaluate seamlessly across the seam, drop that last key, then extend the knot and control arrays periodically by `degree + 2` keys on each side (shifting knots by ±`Duration`).
+Whether a clip loops is stated by the `.anm` or `.node` entry that lists it. For a `.gr2` with no such entry, the importer treats it as looping if `DefaultLoopCount` is 0 and every curve ends within 0.1 of where it starts.
+
+For clips that loop, the exporter keys frames 0…N inclusive, so the last knot (at `Duration`) duplicates the first. To evaluate seamlessly across the seam, drop that last key, then extend the knot and control arrays periodically by `degree + 2` keys on each side (shifting knots by ±`Duration`).
 
 ## `.anm` animation sets
 
-An `.anm` lists the clips available to a model. The importer accepts two shapes:
+An `.anm` lists the clips available to a model, in the [MAXPort INI dialect](maxport-text.md#ini-dialect). `num_animations` comes first, before any section, followed by one `[animationN]` section per clip:
 
-- **XML:** any attribute whose value ends in `.gr2` is a clip path (relative to the `.anm`); the element's `name` attribute, if any, names the clip.
-- **Anything else:** every token matching `<path>.gr2` is a clip, named by its file stem.
+```ini
+num_animations = 20
 
-Clip lists can also live in legacy [`.node` `[animation…]` sections](maxport-text.md#node-hierarchy), which add `synch_point`, `loop_count` and `primary`.
+[animation1]
+name           = "base"
+animation      = "../People/Animations_GenericRig/Natalia/Game_SP/N_G_idle.GR2"
+loop_count     = -1
+primary        = true
+synch_point    = -1
+blend_out_duration = 0.25
+```
+
+| Key | Meaning |
+| --- | --- |
+| `name` | The name the game plays the clip by (`base`, `walk`, `die`, …), often unrelated to the file name |
+| `animation` | Path to the `.gr2`, relative to the `.anm`. At least one retail path is relative to the archive root instead, with no leading `/`, so try that when the first does not exist |
+| `loop_count` | `-1` = loop forever, *N* > 0 = play *N* times |
+| `primary` | `true` on most clips (86%), so it does not single one out; the importer makes the first such clip the active action |
+| `synch_point` | Sync point (kept, not used) |
+| `reversed` | `true` plays the clip backwards. Retail uses it only in `.node` files, for a mech's `back` and `run back` |
+| `blend_in_duration`, `blend_out_duration` | Cross-fade times, presumably in seconds (not read) |
+| `bone_weight` (repeated) | `BONE, weight`, presumably for blending partial-body clips (not read) |
+
+The same sections appear in legacy [`.node` files](maxport-text.md#animation-entries). Several entries may name the same `.gr2`, either as an alias (`run` reusing the walk) or reversed. An entry can also name a file that holds only a skeleton (the `base` of `Env_BlowingPapers`), or a clip that moves none of the rig's bones (`pa_empty.gr2`); the importer warns and carries on.
+
+For files that are not in this form, the importer falls back to collecting every `.gr2` path: from XML attributes, taking the element's `name` as the clip name, or from plain text, named by file stem. No retail file needs this.
