@@ -60,6 +60,7 @@ class Gr2Bone:
     parent_index: int
     local_transform: Gr2Transform
     inverse_world_transform: Tuple[float, ...] = ()  # 16 floats
+    added_from_model: bool = False  # a model joint the .gr2 lacks: local_transform is a placeholder
 
 
 @dataclass

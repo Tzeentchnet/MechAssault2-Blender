@@ -1,7 +1,7 @@
 """MechAssault 2 Model loader: .MGMODEL XML, legacy .NODE/.mesh/.mat INI, ANIMNODE, .anm, and .mtb rules."""
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 import math
 import re
@@ -45,6 +45,18 @@ class TextureSlot:
     tiling: str = ""
     frames: List[str] = field(default_factory=list)
 
+    @property
+    def mirror(self) -> Tuple[bool, bool]:
+        """Whether U and V mirror-repeat, from a tiling string such as "u_mirror | v_wrap"."""
+        low = self.tiling.lower()
+        return "u_mirror" in low, "v_mirror" in low
+
+    @property
+    def clamp(self) -> bool:
+        """Whether both axes hold the edge texel ("u_clamp | v_clamp", the only clamped form retail uses)."""
+        low = self.tiling.lower()
+        return "u_clamp" in low and "v_clamp" in low
+
 
 @dataclass
 class MaterialDef:
@@ -60,8 +72,6 @@ class MaterialDef:
     alpha: AlphaMode = AlphaMode.OPAQUE
     blending: str = "normal"
     shading: str = "gouraud"
-    mirror_u: bool = False
-    mirror_v: bool = False
     colorshift0: Tuple[float, float, float] = (0.0, 0.0, 0.0)
     colorshift1: Tuple[float, float, float] = (0.0, 0.0, 0.0)
     colorshift1_diffuse: bool = False
@@ -86,6 +96,9 @@ class MaterialDef:
 @dataclass
 class NodeLight:
     spot: bool = False
+    # A "fake" light only draws a glow sprite and/or tints the ground lightmap; it lights no geometry
+    fake: bool = False
+    on: bool = True
     color: Tuple[float, float, float] = (1.0, 1.0, 1.0)
     inner_radius: float = 0.0
     outer_radius: float = 0.0
@@ -144,8 +157,16 @@ class AnimClipRef:
     name: str
     path: str
     synch_point: float = 0.0
-    loop_count: int = 0
+    loop_count: int = 0  # -1 = loop forever, N > 0 = play N times, 0 = not stated
     primary: bool = False
+    reverse: bool = False  # played backwards: a mech's "back" is its walk clip reversed
+
+    @property
+    def loop(self) -> Optional[bool]:
+        """True if the clip loops forever, False if it plays a set number of times, None if not stated."""
+        if self.loop_count == 0:
+            return None
+        return self.loop_count < 0
 
 
 @dataclass
@@ -240,54 +261,81 @@ def _is_cutout_capable(mat: MaterialDef) -> bool:
 _GR2_RE = re.compile(r'([^\s"\'=<>]+\.gr2)', re.IGNORECASE)
 
 
-def parse_animation_set(raw_text: bytes | str, anm_path: str) -> List[AnimClipRef]:
-    """Parse an .anm animation set file to extract AnimClipRef entries."""
+def _clip_path(rel: str, base: str, source: Optional[AssetSource]) -> str:
+    """Resolve a clip reference against the file naming it, else against the archive root.
+
+    A few retail references are already root-relative ("models/mechs/...") but lack the leading slash.
+    """
+    path = resolve_relative(base, rel)
+    if source is not None and not source.exists(path):
+        from_root = normalize_path(rel)
+        if source.exists(from_root):
+            return source.canonical_path(from_root) or from_root
+    return path
+
+
+def parse_animation_set(
+    raw_text: bytes | str,
+    anm_path: str,
+    source: Optional[AssetSource] = None,
+) -> List[AnimClipRef]:
+    """Parse an .anm animation set, keeping the first entry for each distinct motion (.gr2 and direction).
+
+    Retail sets are INI text with one [animationN] section per clip, the same sections a .NODE carries.
+    XML and plain lists of .gr2 paths are accepted as fallbacks. With `source`, references are checked
+    against the archive so that root-relative ones resolve too.
+    """
     if isinstance(raw_text, (bytes, bytearray)):
         text = raw_text.rstrip(b"\x00").decode("latin-1", errors="replace")
     else:
         text = raw_text.rstrip("\x00")
-    clips: List[AnimClipRef] = []
-    seen = set()
 
-    # Try XML or INI first if structured
-    stripped = text.lstrip()
-    if stripped.startswith("<"):
+    clips: List[AnimClipRef] = []
+    if text.lstrip().startswith("<"):
         try:
-            root = parse_xml(text)
-            stack = [root]
-            while stack:
-                node = stack.pop()
-                for k, v in node.attrs:
-                    if v.lower().endswith(".gr2"):
-                        p = resolve_relative(anm_path, v)
-                        if p.lower() not in seen:
-                            seen.add(p.lower())
-                            name = node.attr_or("name", file_stem(p))
-                            clips.append(AnimClipRef(name=name, path=p))
-                for c in node.children:
-                    stack.append(c)
-        except Exception:
-            pass
+            stack = [parse_xml(text)]
+        except (ValueError, IndexError):
+            stack = []
+        while stack:
+            node = stack.pop()
+            for _key, value in node.attrs:
+                if value.lower().endswith(".gr2"):
+                    path = _clip_path(value, anm_path, source)
+                    clips.append(AnimClipRef(name=node.attr_or("name", file_stem(path)), path=path))
+            stack.extend(reversed(node.children))
+    else:
+        for section in parse_ini(text):
+            clip = node_animation_clip(section, anm_path, source)
+            if clip is not None:
+                clips.append(clip)
 
     if not clips:
-        # Try INI style [animation] blocks or general .gr2 references
         for m in _GR2_RE.finditer(text):
-            rel = m.group(1).strip()
-            p = resolve_relative(anm_path, rel)
-            if p.lower() not in seen:
-                seen.add(p.lower())
-                clips.append(AnimClipRef(name=file_stem(p), path=p))
-    return clips
+            path = _clip_path(m.group(1).strip(), anm_path, source)
+            clips.append(AnimClipRef(name=file_stem(path), path=path))
+
+    seen: set[Tuple[str, bool]] = set()
+    unique: List[AnimClipRef] = []
+    for clip in clips:
+        key = (clip.path.lower(), clip.reverse)
+        if key not in seen:
+            seen.add(key)
+            unique.append(clip)
+    return unique
 
 
-def node_animation_clip(section: IniSection, node_path: str) -> Optional[AnimClipRef]:
-    """The clip an [animationN] section of a .NODE file declares, or None for any other section."""
+def node_animation_clip(
+    section: IniSection,
+    file_path: str,
+    source: Optional[AssetSource] = None,
+) -> Optional[AnimClipRef]:
+    """The clip an [animationN] section of a .NODE or .anm file declares, or None for any other section."""
     if not section.name.lower().startswith("animation"):
         return None
     rel = section.get("animation", "") or ""
     if not rel:
         return None
-    path = resolve_relative(node_path, rel)
+    path = _clip_path(rel, file_path, source)
     sp = parse_floats(section.get("synch_point", "0") or "0", 1)
     lc = parse_floats(section.get("loop_count", "0") or "0", 1)
     return AnimClipRef(
@@ -296,6 +344,7 @@ def node_animation_clip(section: IniSection, node_path: str) -> Optional[AnimCli
         synch_point=sp[0] if sp else 0.0,
         loop_count=int(lc[0]) if lc else 0,
         primary=parse_bool(section.get("primary", "false") or "false", False),
+        reverse=parse_bool(section.get("reversed", "false") or "false", False),
     )
 
 
@@ -309,11 +358,11 @@ class AnimNodeInfo:
     clips: List[AnimClipRef] = field(default_factory=list)
 
 
-def read_anim_node(raw: bytes | str, node_path: str) -> AnimNodeInfo:
+def read_anim_node(raw: bytes | str, node_path: str, source: Optional[AssetSource] = None) -> AnimNodeInfo:
     """Read the ANIMNODE skeleton, child models and animation clips of the .NODE file `node_path`."""
     info = AnimNodeInfo(path=node_path)
     for s in parse_ini(raw):
-        clip = node_animation_clip(s, node_path)
+        clip = node_animation_clip(s, node_path, source)
         if clip is not None:
             info.clips.append(clip)
             continue
@@ -350,7 +399,7 @@ def find_wrapping_nodes(source: AssetSource, model_path: str) -> List[AnimNodeIn
                 continue
             seen.add(pl)
             try:
-                info = read_anim_node(source.read(p), p)
+                info = read_anim_node(source.read(p), p, source)
             except Exception:
                 continue
             if not info.skeleton:
@@ -366,6 +415,49 @@ def find_wrapping_nodes(source: AssetSource, model_path: str) -> List[AnimNodeIn
     return found
 
 
+def _ini_transform(s: IniSection) -> Tuple[float, ...]:
+    """Local matrix of a legacy .NODE section."""
+    p = parse_floats(s.get("position", "") or "", 3)
+    a = parse_floats(s.get("rot_axis", "") or "", 3)
+    ang = parse_floats(s.get("rot_angle", "") or "", 1)
+    k = parse_floats(s.get("scale", "") or "", 3)
+    return _mat_from_srt(
+        (k[0], k[1], k[2]) if len(k) == 3 else (1.0, 1.0, 1.0),
+        (a[0], a[1], a[2]) if len(a) == 3 else (1.0, 0.0, 0.0),
+        ang[0] if ang else 0.0,
+        (p[0], p[1], p[2]) if len(p) == 3 else (0.0, 0.0, 0.0),
+    )
+
+
+def _ini_light(s: IniSection) -> NodeLight:
+    """Light of a legacy .NODE `type = LIGHT` section."""
+    light_type = (s.get("light_type", "") or "").lower()
+    light = NodeLight(
+        spot=light_type == "spot",
+        fake=light_type == "fake",
+        on=parse_bool(s.get("light_on", "yes") or "yes", True),
+        color=parse_color_255(s.get("light_color", "255,255,255") or "255,255,255"),
+        has_lightmap=parse_bool(s.get("light_lightmap", "no") or "no", False),
+    )
+    for key, field_name in (
+        ("light_inner_radius", "inner_radius"),
+        ("light_radius", "outer_radius"),
+        ("light_inner_angle", "inner_angle"),
+        ("light_outer_angle", "outer_angle"),
+        ("light_lightmap_min_height", "min_height"),
+        ("light_lightmap_max_height", "max_height"),
+        ("light_lightmap_min_radius", "min_radius"),
+        ("light_lightmap_max_radius", "max_radius"),
+    ):
+        vals = parse_floats(s.get(key, "") or "", 1)
+        if vals:
+            setattr(light, field_name, vals[0])
+    if light.has_lightmap:
+        light.min_color = parse_color_255(s.get("light_lightmap_min_color", "") or "255,255,255")
+        light.max_color = parse_color_255(s.get("light_lightmap_max_color", "") or "255,255,255")
+    return light
+
+
 class _ModelAssembler:
     def __init__(self, source: AssetSource, opts: ModelLoadOptions) -> None:
         self.source = source
@@ -375,7 +467,7 @@ class _ModelAssembler:
         self._legacy_materials: Dict[str, int] = {}
         self._node_budget = 0
         self._file_depth = 0
-        self._seen_anims: set[str] = set()
+        self._seen_clips: set[Tuple[str, bool]] = set()
 
     def _find_texture(self, base: str, rel: str) -> str:
         p = resolve_relative(base, rel)
@@ -433,9 +525,6 @@ class _ModelAssembler:
             if slot.slot in ("basetexture", "base"):
                 mat.diffuse_texture = slot.path
                 mat.diffuse_found = slot.found
-                tl = slot.tiling.lower()
-                mat.mirror_u = "u_mirror" in tl
-                mat.mirror_v = "v_mirror" in tl
                 break
         b = mat.blending.lower()
         if b == "alpha":
@@ -520,26 +609,16 @@ class _ModelAssembler:
         )
         self.model.meshes.append(sm)
 
-    def _add_anim_path(self, path: str, name: str = "", synch: float = 0.0, loops: int = 0, primary: bool = False) -> None:
-        canon = self.source.canonical_path(path) if self.source.exists(path) else normalize_path(path)
-        if not canon:
-            return
-        kl = canon.lower()
-        if kl not in self._seen_anims:
-            self._seen_anims.add(kl)
-            self.model.animations.append(canon)
-            self.model.anim_clips.append(
-                AnimClipRef(
-                    name=name or file_stem(canon),
-                    path=canon,
-                    synch_point=synch,
-                    loop_count=loops,
-                    primary=primary,
-                )
-            )
-
     def _add_clip(self, clip: AnimClipRef) -> None:
-        self._add_anim_path(clip.path, clip.name, clip.synch_point, clip.loop_count, clip.primary)
+        """Record `clip` unless the same motion (file and direction) is already listed under another name."""
+        path = self.source.canonical_path(clip.path) or normalize_path(clip.path)
+        key = (path.lower(), clip.reverse)
+        if not path or key in self._seen_clips:
+            return
+        self._seen_clips.add(key)
+        if path not in self.model.animations:
+            self.model.animations.append(path)
+        self.model.anim_clips.append(replace(clip, path=path))
 
     def _adopt_wrapping_node(self) -> None:
         """Take the skeleton and clips of the .NODE that wraps this model, when the model names none."""
@@ -554,13 +633,13 @@ class _ModelAssembler:
 
     def _read_animation_set(self, path: str) -> None:
         if not self.source.exists(path):
+            self.model.warnings.append(f"missing animation set {path}")
             return
         try:
-            data = self.source.read(path)
-            for clip in parse_animation_set(data, path):
-                self._add_anim_path(clip.path, clip.name, clip.synch_point, clip.loop_count, clip.primary)
-        except Exception:
-            pass
+            for clip in parse_animation_set(self.source.read(path), path, self.source):
+                self._add_clip(clip)
+        except Exception as exc:
+            self.model.warnings.append(f"{path}: {exc}")
 
     def _load_mgmodel(self, path: str, parent: int, lod: int) -> None:
         data = self.source.read(path)
@@ -673,7 +752,10 @@ class _ModelAssembler:
         if tag_low == "node_light":
             node.is_light = True
             light = NodeLight()
-            light.spot = el.attr_or("light_type").lower() == "spot"
+            light_type = el.attr_or("light_type").lower()
+            light.spot = light_type == "spot"
+            light.fake = light_type == "fake"
+            light.on = parse_bool(el.attr_or("light_on", "yes"), True)
             light.color = parse_color_255(el.attr_or("light_color", "255,255,255"))
             for attr_name, field_name in (
                 ("light_inner_radius", "inner_radius"),
@@ -713,7 +795,7 @@ class _ModelAssembler:
             if anm:
                 anm_path = resolve_relative(file_path, anm)
                 if anm_path.lower().endswith(".gr2"):
-                    self._add_anim_path(anm_path)
+                    self._add_clip(AnimClipRef(name=file_stem(anm_path), path=anm_path))
                 else:
                     self._read_animation_set(anm_path)
 
@@ -825,6 +907,15 @@ class _ModelAssembler:
                 mat.two_sided = parse_bool(s.get("two_sided", "false") or "false", False)
                 mat.shading = (s.get("shading", "") or "").lower()
                 mat.blending = (s.get("blending", "normal") or "normal").lower()
+                refl = parse_floats(s.get("reflectivity", "0") or "0", 1)
+                if refl:
+                    mat.reflectivity = refl[0]
+                mat.envmap_type = (s.get("envmaptype") or s.get("env_map_type") or "").lower()
+                mat.env_masked = mat.envmap_type == "masked"
+                mat.detail_blend = (s.get("detail_blend", "") or "").lower()
+                dl = parse_floats(s.get("detail_blend_level", "-1") or "-1", 1)
+                if dl:
+                    mat.detail_level = dl[0]
                 for ini_k, slot_k in (
                     ("base", "basetexture"),
                     ("detail", "detailtexture"),
@@ -900,7 +991,7 @@ class _ModelAssembler:
                 sl = s.name.lower()
                 if sl == "fileinfo":
                     continue
-                clip = node_animation_clip(s, canon)
+                clip = node_animation_clip(s, canon, self.source)
                 if clip is not None:
                     self._add_clip(clip)
                     continue
@@ -913,114 +1004,50 @@ class _ModelAssembler:
                 self.model.geometry_path = canon
 
             cursor = 0
-            pending_anim_node = -1
-            pending_children: List[str] = []
 
-            def walk_section() -> None:
-                nonlocal cursor, pending_anim_node, pending_children
-                if cursor >= len(secs):
-                    return
+            def walk(cur_parent: int) -> None:
+                """Build the section at `cursor` and, depth-first, the `num_children` sections after it."""
+                nonlocal cursor
                 self._node_budget += 1
                 if self._node_budget > 20_000:
+                    cursor = len(secs)
                     return
                 s = secs[cursor]
                 cursor += 1
 
-                p_vals = parse_floats(s.get("position", "") or "", 3)
-                pos = (p_vals[0], p_vals[1], p_vals[2]) if len(p_vals) == 3 else (0.0, 0.0, 0.0)
-                a_vals = parse_floats(s.get("rot_axis", "") or "", 3)
-                axis = (a_vals[0], a_vals[1], a_vals[2]) if len(a_vals) == 3 else (1.0, 0.0, 0.0)
-                ang_vals = parse_floats(s.get("rot_angle", "") or "", 1)
-                angle = ang_vals[0] if ang_vals else 0.0
-                s_vals = parse_floats(s.get("scale", "") or "", 3)
-                scale = (s_vals[0], s_vals[1], s_vals[2]) if len(s_vals) == 3 else (1.0, 1.0, 1.0)
-                local = _mat_from_srt(scale, axis, angle, pos)
                 ntype = s.get("type", "NODE") or "NODE"
                 turned_on = parse_bool(s.get("turned_on", "true") or "true", True)
-                ni = self._new_node(s.name, ntype, parent, local, turned_on, lod)
+                ni = self._new_node(s.name, ntype, cur_parent, _ini_transform(s), turned_on, lod)
+                node = self.model.nodes[ni]
 
                 if ntype.lower() == "animnode":
                     sk = s.get("skeleton", "") or ""
-                    if sk:
+                    if sk and not self.model.skeleton:
                         skp = resolve_relative(canon, sk)
-                        if not self.model.skeleton:
-                            self.model.skeleton = self.source.canonical_path(skp) or skp
-                    pending_children = [resolve_relative(canon, c) for c in s.get_all("child") if c]
-                    pending_anim_node = ni
+                        self.model.skeleton = self.source.canonical_path(skp) or skp
+                    for rel in s.get_all("child"):
+                        if rel:
+                            child = resolve_relative(canon, rel)
+                            self._load_any(resolve_model_path(self.source, child) or child, ni, lod)
                     return
 
-                bone_names = s.get_all("bone")
-                if bone_names:
-                    self.model.nodes[ni].bone_names.extend(bone_names)
+                if ntype.lower() == "light":
+                    node.is_light = True
+                    node.light = _ini_light(s)
 
+                node.bone_names.extend(s.get_all("bone"))
                 for m_rel in s.get_all("mesh"):
                     if m_rel:
                         self._legacy_mesh(resolve_relative(canon, m_rel), ni)
 
                 k_vals = parse_floats(s.get("num_children", "0") or "0", 1)
-                kids = int(k_vals[0]) if k_vals else 0
-                for _ in range(kids):
+                for _ in range(int(k_vals[0]) if k_vals else 0):
                     if cursor >= len(secs):
                         break
-                    # Recursive child under ni
-                    _walk_child(ni)
-
-            def _walk_child(cur_parent: int) -> None:
-                nonlocal cursor, pending_anim_node, pending_children
-                if cursor >= len(secs):
-                    return
-                self._node_budget += 1
-                if self._node_budget > 20_000:
-                    return
-                s = secs[cursor]
-                cursor += 1
-                p_vals = parse_floats(s.get("position", "") or "", 3)
-                pos = (p_vals[0], p_vals[1], p_vals[2]) if len(p_vals) == 3 else (0.0, 0.0, 0.0)
-                a_vals = parse_floats(s.get("rot_axis", "") or "", 3)
-                axis = (a_vals[0], a_vals[1], a_vals[2]) if len(a_vals) == 3 else (1.0, 0.0, 0.0)
-                ang_vals = parse_floats(s.get("rot_angle", "") or "", 1)
-                angle = ang_vals[0] if ang_vals else 0.0
-                s_vals = parse_floats(s.get("scale", "") or "", 3)
-                scale = (s_vals[0], s_vals[1], s_vals[2]) if len(s_vals) == 3 else (1.0, 1.0, 1.0)
-                local = _mat_from_srt(scale, axis, angle, pos)
-                ntype = s.get("type", "NODE") or "NODE"
-                turned_on = parse_bool(s.get("turned_on", "true") or "true", True)
-                ni = self._new_node(s.name, ntype, cur_parent, local, turned_on, lod)
-
-                if ntype.lower() == "animnode":
-                    sk = s.get("skeleton", "") or ""
-                    if sk:
-                        skp = resolve_relative(canon, sk)
-                        if not self.model.skeleton:
-                            self.model.skeleton = self.source.canonical_path(skp) or skp
-                    pending_children = [resolve_relative(canon, c) for c in s.get_all("child") if c]
-                    pending_anim_node = ni
-                    return
-
-                bone_names = s.get_all("bone")
-                if bone_names:
-                    self.model.nodes[ni].bone_names.extend(bone_names)
-
-                for m_rel in s.get_all("mesh"):
-                    if m_rel:
-                        self._legacy_mesh(resolve_relative(canon, m_rel), ni)
-
-                k_vals = parse_floats(s.get("num_children", "0") or "0", 1)
-                kids = int(k_vals[0]) if k_vals else 0
-                for _ in range(kids):
-                    if cursor >= len(secs):
-                        break
-                    _walk_child(ni)
+                    walk(ni)
 
             while cursor < len(secs):
-                pending_anim_node = -1
-                pending_children = []
-                walk_section()
-                if pending_anim_node >= 0:
-                    an = pending_anim_node
-                    for c_path in pending_children:
-                        resolved_child = resolve_model_path(self.source, c_path) or c_path
-                        self._load_any(resolved_child, an, lod)
+                walk(parent)
         finally:
             self._file_depth -= 1
 
@@ -1164,15 +1191,14 @@ class _ModelAssembler:
 
         kept: List[SubMeshDef] = []
         for sm in self.model.meshes:
-            vis = not sm.shadow
+            shown = True
             if 0 <= sm.node_index < len(self.model.nodes):
                 nd = self.model.nodes[sm.node_index]
-                if not nd.turned_on or nd.hidden_by_mtb:
-                    vis = False
-                if nd.lod > 0 and not self.opts.all_lods:
-                    vis = False
-            sm.visible = vis
-            if vis or self.opts.include_invisible:
+                if not nd.turned_on or nd.hidden_by_mtb or (nd.lod > 0 and not self.opts.all_lods):
+                    shown = False
+            # Shadow hulls are only read when asked for; they are kept, but never as visible geometry
+            sm.visible = shown and not sm.shadow
+            if shown or self.opts.include_invisible:
                 kept.append(sm)
         self.model.meshes = kept
         return self.model

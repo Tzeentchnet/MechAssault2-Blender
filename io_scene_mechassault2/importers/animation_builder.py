@@ -8,7 +8,17 @@ import bpy
 import numpy as np
 from mathutils import Matrix, Vector
 
-from ..formats.gr2 import Gr2Animation, Gr2Curve, Gr2Skeleton, Gr2Transform, evaluate_curve_np, loop_curve
+from ..formats.gr2 import (
+    Gr2Animation,
+    Gr2Curve,
+    Gr2Skeleton,
+    Gr2Transform,
+    evaluate_curve_np,
+    loop_curve,
+    parse_gr2,
+)
+from ..formats.mgf import AssetSource
+from ..formats.model import AnimClipRef
 from .coord import gr2_basis_to_blender, gr2_trs_to_blender_matrix
 
 
@@ -17,8 +27,16 @@ from .coord import gr2_basis_to_blender, gr2_trs_to_blender_matrix
 #: actions use it to map Granny transforms onto the bone's actual rest frame.
 GR2_REST_PROP = "ma2_gr2_rest_world"
 
+#: Bone ID property holding the bone's Granny rest local transform (16 floats: position, xyzw
+#: quaternion, row-major 3x3 scale/shear). A clip file rarely carries a skeleton, so this is what stands
+#: in for the curves it leaves out when it is applied to an existing rig.
+GR2_REST_LOCAL_PROP = "ma2_gr2_rest_local"
+
 #: Object ID property marking armatures built by this importer
 MA2_RIG_PROP = "ma2_rig"
+
+#: Object ID property holding the scale a rig was imported at, so that later clips are scaled to match
+MA2_SCALE_PROP = "ma2_scale"
 
 
 def build_armature(
@@ -155,6 +173,7 @@ def build_armature(
     # Editor's default "Only Show Selected" filter hides channels of unselected bones, so an
     # unselected rig looks like it has no keyframes
     arm_obj[MA2_RIG_PROP] = True
+    arm_obj[MA2_SCALE_PROP] = scale
     for pb in arm_obj.pose.bones:
         pb.select = True
 
@@ -163,6 +182,9 @@ def build_armature(
     for i, b in enumerate(bones):
         bl_bone = arm_data.bones[bl_bone_names[i]]
         bl_bone[GR2_REST_PROP] = [v for row in world_mats[i] for v in row]
+        lt = b.local_transform
+        if not b.added_from_model and len(lt.scale_shear) == 9:
+            bl_bone[GR2_REST_LOCAL_PROP] = [*lt.position, *lt.orientation, *lt.scale_shear]
         if 0 <= b.parent_index < n_bones and b.parent_index != i:
             parent_bl = arm_data.bones[bl_bone_names[b.parent_index]]
             actual_rest_local.append(parent_bl.matrix_local.inverted() @ bl_bone.matrix_local)
@@ -178,6 +200,32 @@ def gr2_rest_world(bone: bpy.types.Bone) -> Matrix:
     if vals is not None and len(vals) == 16:
         return Matrix([list(vals[r * 4:(r + 1) * 4]) for r in range(4)])
     return bone.matrix_local.copy()
+
+
+def gr2_rest_local(bone: bpy.types.Bone) -> Optional[Gr2Transform]:
+    """The Granny rest local transform stored on `bone` by build_armature, if it has one."""
+    vals = bone.get(GR2_REST_LOCAL_PROP)
+    if vals is None or len(vals) != 16:
+        return None
+    v = [float(x) for x in vals]
+    return Gr2Transform(position=tuple(v[:3]), orientation=tuple(v[3:7]), scale_shear=tuple(v[7:]))
+
+
+def _fill_missing_from_rest(
+    local: np.ndarray,
+    rest_local: Matrix,
+    has_pos: bool,
+    has_rot: bool,
+    has_scale: bool,
+) -> None:
+    """Replace the identity parts of (T, 4, 4) `local` (translation, then rotation @ scale) by `rest_local`'s."""
+    rot = np.array(rest_local.to_quaternion().to_matrix(), dtype=np.float64)
+    if not has_scale:
+        local[:, :3, :3] = local[:, :3, :3] @ (rot.T @ np.array(rest_local.to_3x3(), dtype=np.float64))
+    if not has_rot:
+        local[:, :3, :3] = rot @ local[:, :3, :3]
+    if not has_pos:
+        local[:, :3, 3] = np.array(rest_local.translation, dtype=np.float64)
 
 
 # --------------------------------------------------------------------------- #
@@ -401,6 +449,7 @@ def build_action(
     push_to_nla: bool = True,
     set_scene_range: bool = True,
     loop: Optional[bool] = None,
+    reverse: bool = False,
 ) -> bpy.types.Action:
     """Create a Blender 5.2 Slotted Action on `armature_obj` from a Gr2Animation.
 
@@ -412,6 +461,11 @@ def build_action(
     (`clip_is_closed`), since MA2 exports leave DefaultLoopCount at 0 on one-shot clips too.
     Looping clips are sampled periodically (see `loop_curve`): the last key equals the first, and
     each F-curve gets a Cycles modifier so playback wraps without a seam.
+
+    `reverse` plays the clip backwards, as the game does for entries marked `reversed`.
+
+    A track may leave out a position, orientation or scale curve; the bone then keeps its rest value, taken
+    from `skeleton`, else from what build_armature stored on the bone, else from the bone's rest matrix.
     """
     clip_name = action_name or anim.name or "MA2_Animation"
     action = bpy.data.actions.new(name=clip_name)
@@ -458,7 +512,8 @@ def build_action(
             g_parent = gr2_rest_world(bl_bone.parent) if bl_bone.parent is not None else Matrix.Identity(4)
             left = np.array(bl_bone.matrix_local.inverted() @ g_parent, dtype=np.float64)
             right = np.array(g_rest.inverted() @ bl_bone.matrix_local, dtype=np.float64)
-            s_rest = skel_rest_by_lower.get(track.name.lower(), Gr2Transform())
+            s_rest = skel_rest_by_lower.get(track.name.lower()) or gr2_rest_local(bl_bone)
+            defaults = s_rest or Gr2Transform()
 
             times, interpolation = track_key_times(
                 (track.position, track.orientation, track.scale_shear), duration, sample_fps
@@ -467,11 +522,23 @@ def build_action(
                 pos_c, rot_c, ss_c = (loop_curve(c, duration) for c in (track.position, track.orientation, track.scale_shear))
             else:
                 pos_c, rot_c, ss_c = track.position, track.orientation, track.scale_shear
-            pos = evaluate_curve_np(pos_c, times, s_rest.position)
-            rot = evaluate_curve_np(rot_c, times, s_rest.orientation)
-            ss = evaluate_curve_np(ss_c, times, s_rest.scale_shear)
+            pos = evaluate_curve_np(pos_c, times, defaults.position)
+            rot = evaluate_curve_np(rot_c, times, defaults.orientation)
+            ss = evaluate_curve_np(ss_c, times, defaults.scale_shear)
 
-            basis = left @ gr2_trs_to_blender_np(pos, rot, ss, world_scale=scale, axes=axes) @ right
+            local = gr2_trs_to_blender_np(pos, rot, ss, world_scale=scale, axes=axes)
+            if s_rest is None and any(c is None for c in (pos_c, rot_c, ss_c)):
+                _fill_missing_from_rest(
+                    local, g_parent.inverted() @ g_rest, pos_c is not None, rot_c is not None, ss_c is not None
+                )
+            basis = left @ local @ right
+            if reverse and times.size > 1:
+                order = np.arange(times.size)[::-1]
+                if interpolation == _INTERP_CONSTANT:
+                    # A held key shows the value of the interval after it, which started one key earlier
+                    order = np.append(order[1:], 0)
+                basis = basis[order]
+                times = (duration - times)[::-1]
             locs, quats, scales = decompose_np(basis)
             quats = make_quats_continuous(quats)
             if cyclic and times.size > 1 and abs(times[-1] - duration) < 1e-6 and abs(times[0]) < 1e-6:
@@ -511,3 +578,62 @@ def build_action(
         track_nla.mute = True
 
     return action
+
+
+def build_clips(
+    armature_obj: bpy.types.Object,
+    clips: Sequence[AnimClipRef],
+    source: AssetSource,
+    skeleton: Optional[Gr2Skeleton] = None,
+    fps: float = 30.0,
+    scale: float = 1.0,
+) -> Tuple[List[bpy.types.Action], List[str]]:
+    """Build an action on `armature_obj` for every clip; returns (actions, warnings).
+
+    The primary clip (else the first) is left active, with the scene's frame range and rate set to it.
+    `skeleton` supplies the rest pose; without it, a skeleton in the clip's own file does.
+    """
+    actions: List[bpy.types.Action] = []
+    warnings: List[str] = []
+    active: Optional[bpy.types.Action] = None
+    preferred = next((c for c in clips if c.primary), clips[0] if clips else None)
+    bone_names = {b.name.lower() for b in armature_obj.data.bones}
+
+    for clip in clips:
+        try:
+            gr2 = parse_gr2(source.read(clip.path))
+            if not gr2.animations:
+                warnings.append(f"{clip.path} holds no animation")
+            for anim in gr2.animations:
+                tracks = {t.name.lower() for tg in anim.track_groups for t in tg.transform_tracks}
+                if not tracks & bone_names:
+                    warnings.append(f"Animation {clip.path} moves no bone of {armature_obj.name}")
+                    continue
+                action = build_action(
+                    armature_obj,
+                    anim,
+                    skeleton=skeleton or (gr2.skeletons[0] if gr2.skeletons else None),
+                    fps=fps,
+                    scale=scale,
+                    action_name=(clip.name if len(gr2.animations) == 1 else "") or anim.name,
+                    set_scene_range=False,
+                    loop=clip.loop,
+                    reverse=clip.reverse,
+                )
+                actions.append(action)
+                if active is None or clip is preferred:
+                    active = action
+        except Exception as exc:
+            warnings.append(f"Animation {clip.path} load failed: {exc}")
+
+    if active is not None:
+        armature_obj.animation_data.action = active
+        armature_obj.animation_data.action_slot = active.slots[0]
+        scene = bpy.context.scene
+        if fps > 0.0:
+            fps_int = max(1, int(round(fps)))
+            scene.render.fps = fps_int
+            scene.render.fps_base = fps_int / fps
+        scene.frame_start = int(active.frame_start)
+        scene.frame_end = playback_end_frame(active)
+    return actions, warnings

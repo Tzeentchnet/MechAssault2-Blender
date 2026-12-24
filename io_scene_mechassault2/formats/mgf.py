@@ -9,7 +9,7 @@ import struct
 from typing import BinaryIO, Dict, List, Optional, Sequence, Tuple
 import zlib
 
-from .text_utils import extension, file_name, file_stem, folder_of, normalize_path
+from .text_utils import extension, file_stem, folder_of, normalize_path
 from .xiso import XisoArchive, is_xiso_file
 
 MGF_SIGNATURE = b"mgf "
@@ -307,6 +307,7 @@ class AssetSource:
         self.archives = archive_set
         self.disk_root = Path(disk_root) if disk_root else None
         self._disk_index: Optional[Dict[str, Path]] = None
+        self._listings: Dict[Path, Dict[str, str]] = {}  # folder -> {lower-cased name: name on disk}
 
     def _ensure_disk_index(self) -> Dict[str, Path]:
         if self._disk_index is not None:
@@ -321,14 +322,35 @@ class AssetSource:
         self._disk_index = idx
         return idx
 
+    def _listing(self, folder: Path) -> Dict[str, str]:
+        names = self._listings.get(folder)
+        if names is None:
+            try:
+                names = {name.lower(): name for name in os.listdir(folder)}
+            except OSError:
+                names = {}
+            self._listings[folder] = names
+        return names
+
     def _find_disk_path(self, path: str) -> Optional[Path]:
-        if not self.disk_root:
-            return None
+        """The loose file for `path`, matched without regard to case.
+
+        Looks only in the folders along the path: the root may be an unrelated folder (such as Downloads)
+        that a loose file was picked from, so walking all of it on every miss would be slow.
+        """
         norm = normalize_path(path)
+        if not self.disk_root or not norm:
+            return None
         direct = self.disk_root / norm
         if direct.is_file():
             return direct
-        return self._ensure_disk_index().get(norm.lower())
+        cur = self.disk_root
+        for part in norm.split("/"):
+            name = self._listing(cur).get(part.lower())
+            if name is None:
+                return None
+            cur = cur / name
+        return cur if cur.is_file() else None
 
     def exists(self, path: str) -> bool:
         if not path:
@@ -462,29 +484,28 @@ def open_game_archives(
             aset.add(root)
         return aset
 
-    opened: set[Path] = set()
+    if not root.is_dir():
+        return aset
 
-    def try_add(p: Path) -> None:
-        rp = p.resolve()
-        if rp in opened or not rp.is_file():
-            return
-        opened.add(rp)
-        aset.add(rp)
-
+    all_mgfs = sorted((p for p in root.iterdir() if p.suffix.lower() == ".mgf"), key=lambda p: p.name.lower())
+    level: List[Path] = []
     if level_mgf:
         lp = Path(level_mgf)
-        if not lp.is_absolute():
-            lp = root / lp
-        try_add(lp)
+        level = [lp] if lp.is_absolute() else [p for p in all_mgfs if p.name.lower() == lp.name.lower()]
+    # Base / common first after the active level archive
+    base = [p for p in all_mgfs if p.name.lower().startswith("base")]
+    priority = [p for p in all_mgfs if p.name.lower() in ("common.mgf", "templates.mgf")]
 
-    if root.is_dir():
-        # Base / common first after the active level archive
-        all_mgfs = sorted(root.glob("*.mgf"), key=lambda p: p.name.lower())
-        priority = [p for p in all_mgfs if p.name.lower() in ("common.mgf", "templates.mgf")]
-        base_mgfs = [p for p in all_mgfs if p.name.lower().startswith("base")]
-        rest = [p for p in all_mgfs if p not in priority and p not in base_mgfs]
-        for p in base_mgfs + priority + rest:
-            try_add(p)
+    opened: set[Path] = set()
+    try:
+        for p in level + base + priority + all_mgfs:
+            rp = p.resolve()
+            if rp not in opened and rp.is_file():
+                opened.add(rp)
+                aset.add(rp)
+    except Exception:
+        aset.close()
+        raise
     return aset
 
 

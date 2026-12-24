@@ -31,7 +31,14 @@ from io_scene_mechassault2.formats.index_cache import (
     load_state,
     scan_or_load_index,
 )
-from io_scene_mechassault2.formats.map_wdf import TemplateCatalog, discover_maps, load_map
+from io_scene_mechassault2.formats.map_wdf import (
+    _NON_PLACED_CLASSES,
+    TemplateCatalog,
+    _first_draws,
+    _GameRng,
+    discover_maps,
+    load_map,
+)
 from io_scene_mechassault2.formats.mgf import (
     ArchiveSet,
     AssetSource,
@@ -45,19 +52,19 @@ from io_scene_mechassault2.formats.mgic_texture import (
     decode_culture_map_u16,
     decode_heightfield_samples8,
     decode_mgic_texture,
-    parse_mgic_picture_header,
 )
 from io_scene_mechassault2.formats.model import (
     AlphaMode,
     ModelLoadOptions,
+    TextureSlot,
     find_wrapping_nodes,
     load_model,
     parse_animation_set,
 )
 from io_scene_mechassault2.formats.wdf import (
     K_CULTURE_MAP,
-    PropType,
     WdfTree,
+    known_wdf_name,
     parse_wdf,
     wdf_key,
 )
@@ -75,7 +82,6 @@ from tests.test_fixtures import (
     make_dxt3_solid_block,
     make_dxt5_solid_block,
     morton_swizzle_rgba32,
-    wdf_prop_i32,
     wdf_prop_str,
     wdf_prop_u32,
     write_synthetic_xiso,
@@ -271,9 +277,15 @@ class TestWdfAndModel(unittest.TestCase):
                 src = AssetSource(archive_set=archives)
                 m = load_model(src, "Models/Mech.MGMODEL", ModelLoadOptions())
                 self.assertEqual(m.skeleton, "Models/MechSkel.gr2")
-                self.assertEqual(len(m.anim_clips), 1)
-                self.assertEqual(m.anim_clips[0].name, "Walk")
-                self.assertEqual(m.anim_clips[0].path, "Anims/Walk.gr2")
+                self.assertEqual(
+                    [(c.name, c.path, c.loop, c.primary, c.reverse, c.synch_point) for c in m.anim_clips],
+                    [
+                        ("base", "Anims/Walk.gr2", False, False, False, 0.5),
+                        ("run", "Anims/Run.gr2", True, True, False, 0.0),
+                        ("back", "Anims/Run.gr2", True, False, True, 0.0),  # "run_again" repeats "run"
+                    ],
+                )
+                self.assertEqual(m.animations, ["Anims/Walk.gr2", "Anims/Run.gr2"])
                 # Only HullMesh visible: LowLodMesh filtered by LOD != 0, HiddenWing filtered by Mech.mtb!
                 self.assertEqual(len(m.meshes), 1)
                 sm = m.meshes[0]
@@ -284,8 +296,17 @@ class TestWdfAndModel(unittest.TestCase):
                 self.assertAlmostEqual(sm.tint[0], 200 / 255.0, places=3)
                 # NodeLight parsed
                 lights = [n for n in m.nodes if n.is_light]
-                self.assertEqual(len(lights), 1)
-                self.assertTrue(lights[0].light.spot)
+                self.assertEqual([n.name for n in lights], ["Headlight", "PinLight", "ShockLight"])
+                self.assertEqual([n.light.spot for n in lights], [True, False, False])
+                self.assertEqual([n.light.fake for n in lights], [False, True, False])
+                self.assertEqual([n.hidden_by_mtb for n in lights], [False, False, True])
+
+                # Shadow hulls are kept on request, but never as visible geometry
+                shadowed = load_model(src, "Models/Mech.MGMODEL", ModelLoadOptions(include_shadow_meshes=True))
+                self.assertEqual(
+                    [(s.name, s.shadow, s.visible) for s in shadowed.meshes],
+                    [("HullMesh", False, True), ("LowLodMesh", True, False)],
+                )
 
                 # Legacy .NODE + ANIMNODE redirect
                 leg = load_model(src, "Models/Legacy.NODE", ModelLoadOptions())
@@ -293,8 +314,13 @@ class TestWdfAndModel(unittest.TestCase):
                 self.assertEqual(len(leg.meshes), 1)
                 self.assertEqual(leg.meshes[0].name, "BoxMesh")
                 self.assertEqual(leg.materials[0].alpha, AlphaMode.OPAQUE)
+                body, lamp = leg.nodes[-2:]
+                self.assertEqual((body.name, lamp.name, lamp.parent), ("BodyNode", "Lamp", len(leg.nodes) - 2))
+                self.assertTrue(lamp.is_light and lamp.light.has_lightmap and not lamp.light.fake)
+                self.assertEqual((lamp.light.color, lamp.light.outer_radius), ((1.0, 0.0, 0.0), 10.0))
+                self.assertAlmostEqual(lamp.world[13], 3.0)  # one unit up from BodyNode, itself one up
 
-                # Animation set parser directly (text and XML)
+                # Animation set fallbacks for other layouts (plain text and XML)
                 clips = parse_animation_set(b'idle\t"../Anims/Idle.gr2"\t0.25\t0\n', "Models/MechAnims.anm")
                 self.assertEqual(len(clips), 1)
                 self.assertEqual(clips[0].path, "Anims/Idle.gr2")
@@ -304,6 +330,56 @@ class TestWdfAndModel(unittest.TestCase):
                 self.assertEqual(xml_clips[0].name, "anim_idle")
             finally:
                 archives.close()
+
+
+class TestTextureTiling(unittest.TestCase):
+    def test_tiling_flags(self) -> None:
+        def flags(tiling: str) -> tuple:
+            slot = TextureSlot(slot="basetexture", path="a.tif", tiling=tiling)
+            return (*slot.mirror, slot.clamp)
+
+        self.assertEqual(flags("U_WRAP | V_WRAP"), (False, False, False))
+        self.assertEqual(flags("U_MIRROR | V_WRAP"), (True, False, False))
+        self.assertEqual(flags("U_WRAP | V_MIRROR"), (False, True, False))
+        self.assertEqual(flags("U_MIRROR | V_MIRROR"), (True, True, False))
+        self.assertEqual(flags("U_CLAMP | V_CLAMP"), (False, False, True))
+        self.assertEqual(flags(""), (False, False, False))
+
+
+class TestAssetSources(unittest.TestCase):
+    def test_loose_lookup_ignores_case_without_walking_the_root(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "Models" / "Props").mkdir(parents=True)
+            (root / "Models" / "Props" / "Crate.MGMODEL").write_bytes(b"x")
+            src = AssetSource(disk_root=root)
+            self.assertTrue(src.exists("models/PROPS/crate.mgmodel"))
+            self.assertEqual(src.read("MODELS/props/crate.mgmodel"), b"x")
+            self.assertFalse(src.exists("Models/Props"))
+            self.assertFalse(src.exists("Models/Props/missing.tif"))
+            self.assertIsNone(src._disk_index, "a miss must not index the whole disk root")
+            self.assertEqual(src.list_all("crate"), ["Models/Props/Crate.MGMODEL"])
+
+    def test_level_archive_first_and_failed_open_closes_all(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            for name in ("common", "arena", "zeta"):
+                (root / f"{name}.mgf").write_bytes(build_mgf_v4({"who.txt": name.encode()}))
+            aset = open_game_archives(root, level_mgf="Zeta.mgf")
+            self.assertEqual([a.name for a in aset.archives], ["zeta.mgf", "common.mgf", "arena.mgf"])
+            self.assertEqual(aset.read("who.txt"), b"zeta")
+            aset.close()
+
+            (root / "broken.mgf").write_bytes(b"not an archive")
+            closed = []
+            real_close = ArchiveSet.close
+            ArchiveSet.close = lambda self: (closed.append(len(self.archives)), real_close(self))[1]
+            try:
+                with self.assertRaises(Exception):
+                    open_game_archives(root)
+            finally:
+                ArchiveSet.close = real_close
+            self.assertEqual(closed, [2])  # common and arena were already open
 
 
 def _mech_archive_files() -> dict:
@@ -543,9 +619,43 @@ class TestMapWdf(unittest.TestCase):
                 self.assertIsNotNone(by_cls["MATank"].custom_color)
                 self.assertIn("MAPointLight", by_cls)
 
+                self.assertEqual([e.name for e in mdata.entities if not e.visible], ["Trigger_Block"])
+
                 self.assertGreater(len(mdata.culture_instances), 0)
+                none = load_map(src, maps[0].world_path, catalog=cat, max_culture_instances=0)
+                self.assertEqual((none.culture_instances, none.warnings), ([], mdata.warnings))
             finally:
                 archives.close()
+
+    def test_non_placed_classes_are_named(self) -> None:
+        """Classes are skipped by name, so each one must be in the hash table to be recognised."""
+        self.assertEqual([n for n in _NON_PLACED_CLASSES if known_wdf_name(wdf_key(n)) != n], [])
+
+    def test_culture_rng_matches_full_generator(self) -> None:
+        """The shortcut for a seed's first outputs agrees with a plain MT19937 across state refills."""
+
+        def reference(seed: int, count: int) -> list:
+            mt = [(seed & 0xFFFFFFFF) or 0x1105]
+            for _ in range(623):
+                mt.append((69069 * mt[-1]) & 0xFFFFFFFF)
+            out = []
+            while len(out) < count:
+                for k in range(624):
+                    y = (mt[k] & 0x80000000) | (mt[(k + 1) % 624] & 0x7FFFFFFF)
+                    mt[k] = mt[(k + 397) % 624] ^ (y >> 1) ^ (0x9908B0DF if y & 1 else 0)
+                for y in mt:
+                    y ^= y >> 11
+                    y ^= (y << 7) & 0x9D2C5680
+                    y ^= (y << 15) & 0xEFC60000
+                    out.append((y ^ (y >> 18)) & 0xFFFFFFFF)
+            return out[:count]
+
+        seeds = [0, 1, 0x1105, (37 << 16) ^ 912, 0xFFFFFFFF]
+        for seed in seeds:
+            rng = _GameRng(seed)
+            self.assertEqual([rng.next_u32() for _ in range(1300)], reference(seed, 1300), hex(seed))
+        firsts = _first_draws(np.array(seeds, dtype=np.uint64)).tolist()
+        self.assertEqual(firsts, [_GameRng(s).range(0.0, 1.0) for s in seeds])
 
 
 class TestXisoAndIndexCache(unittest.TestCase):

@@ -2,8 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-import math
-from typing import Dict, Optional
+from typing import Dict, Optional, Tuple
 
 import bpy
 import numpy as np
@@ -15,7 +14,7 @@ from ..formats.model import ModelDef, ModelLoadOptions, load_model
 from ..formats.text_utils import file_stem, normalize_path
 from .coord import SWAP_YZ, entity_matrix_to_blender, pos_to_blender
 from .material_builder import build_terrain_material, new_mix_rgba
-from .model_builder import ModelBuildCache, ModelImportSettings, build_model_in_blender
+from .model_builder import ModelBuildCache, ModelImportSettings, build_model_in_blender, hide_object
 from .texture_builder import TextureLibrary
 
 
@@ -29,7 +28,7 @@ class MapImportSettings:
     import_sky: bool = True
     import_lights: bool = True
     import_culture: bool = True
-    max_culture_instances: int = 8000
+    max_culture_instances: int = 6000
     pack_textures: bool = True
 
 
@@ -58,10 +57,7 @@ def _build_terrain_object(
 
     verts = np.stack((grid_x, grid_z, grid_y), axis=-1).reshape((-1, 3))
 
-    # UVs: u = gx / (w - 1), v = gz / (h - 1) -> Blender bottom-up V matches 1 - (1 - gz/(h-1)) = gz/(h-1)?
-    # Wait: stored row 0 is z = (h-1)*scale (north edge, colormap row 0, V_d3d = 0 -> V_bl = 1).
-    # Stored row h-1 is z = 0 (south edge, colormap bottom, V_d3d = 1 -> V_bl = 0).
-    # Since gz=0 is south (z=0), V_bl = gz / (h - 1), which is 0 at south and 1 at north!
+    # Row gz = 0 is the south edge (z = 0), the bottom row of the colormap, so V needs no flip in Blender
     u_vals = np.linspace(0.0, 1.0, w, dtype=np.float32)
     v_vals = np.linspace(0.0, 1.0, h, dtype=np.float32)
     uv_x, uv_y = np.meshgrid(u_vals, v_vals)
@@ -108,11 +104,13 @@ def _build_terrain_object(
 def _setup_world_environment(map_data: MapData, tex_lib: TextureLibrary, light_col: bpy.types.Collection, scale: float) -> None:
     env = map_data.environment
 
-    # World shader (ambient + optional cubemap)
-    world = bpy.context.scene.world
-    if world is None:
-        world = bpy.data.worlds.new(f"{map_data.name}_World")
-        bpy.context.scene.world = world
+    # World shader (ambient + optional cubemap), in a World of its own: the scene's current one may hold
+    # the user's lighting, so it is kept in the file rather than overwritten
+    previous = bpy.context.scene.world
+    if previous is not None:
+        previous.use_fake_user = True
+    world = bpy.data.worlds.new(f"{map_data.name}_World")
+    bpy.context.scene.world = world
     if hasattr(world, "use_nodes") and not world.use_nodes:
         world.use_nodes = True
 
@@ -310,8 +308,8 @@ def build_map_in_blender(
                 )
                 obj.matrix_world = mat_world
                 if not ent.visible:
-                    obj.hide_set(True)
-                    obj.hide_render = True
+                    for part in (obj, *obj.children_recursive):
+                        hide_object(part)
                 continue
 
         # Fallback Empty marker for non-modeled units/spawns (MALevelStart etc.)

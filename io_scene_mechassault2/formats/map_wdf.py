@@ -10,7 +10,7 @@ from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 
-from .mgf import ArchiveSet, AssetSource, MGFArchive
+from .mgf import AssetSource, MGFArchive
 from .xiso import XisoArchive, is_xiso_file
 from .mgic_texture import decode_culture_map_u16, decode_heightfield_samples8
 from .text_utils import (
@@ -19,7 +19,7 @@ from .text_utils import (
     parse_ini,
     parse_road_definition,
 )
-from .wdf import K_CULTURE_MAP, WdfFile, WdfObject, WdfTree, parse_wdf, wdf_key
+from .wdf import K_CULTURE_MAP, WdfFile, WdfTree, parse_wdf, wdf_key
 
 
 @dataclass
@@ -321,26 +321,49 @@ class MapData:
 # GameRng (MT19937 with old-style seed, matching app_culture.cpp)
 # ---------------------------------------------------------------------------
 
+_RNG_N, _RNG_M = 624, 397
+_RNG_POWERS = [1] * _RNG_N  # 69069 ** i mod 2 ** 32: the seeded state is seed * powers
+for _i in range(1, _RNG_N):
+    _RNG_POWERS[_i] = (69069 * _RNG_POWERS[_i - 1]) & 0xFFFFFFFF
+
+
+def _rng_seed(seed: int) -> int:
+    return (seed & 0xFFFFFFFF) or 0x1105
+
+
 class _GameRng:
-    __slots__ = ("mt", "idx")
+    """The game's generator. Culture seeds one per grid cell and draws only a few numbers from each.
+
+    The first 227 outputs each depend on just three words of the seeded state, so the 624-word state is
+    built only for the rare cell that draws more than that.
+    """
+
+    __slots__ = ("seed", "mt", "idx")
 
     def __init__(self, seed: int) -> None:
-        mt = [0] * 624
-        mt[0] = (seed & 0xFFFFFFFF) if (seed & 0xFFFFFFFF) else 0x1105
-        for i in range(1, 624):
-            mt[i] = (69069 * mt[i - 1]) & 0xFFFFFFFF
-        self.mt = mt
-        self.idx = 624
+        self.seed = _rng_seed(seed)
+        self.mt: Optional[List[int]] = None
+        self.idx = 0
+
+    def _twist(self) -> None:
+        mt = self.mt
+        if mt is None:
+            mt = self.mt = [(self.seed * p) & 0xFFFFFFFF for p in _RNG_POWERS]
+        for k in range(_RNG_N):
+            y = (mt[k] & 0x80000000) | (mt[(k + 1) % _RNG_N] & 0x7FFFFFFF)
+            mt[k] = mt[(k + _RNG_M) % _RNG_N] ^ (y >> 1) ^ (0x9908B0DF if (y & 1) else 0)
 
     def next_u32(self) -> int:
-        if self.idx >= 624:
-            mt = self.mt
-            for k in range(624):
-                y = (mt[k] & 0x80000000) | (mt[(k + 1) % 624] & 0x7FFFFFFF)
-                mt[k] = mt[(k + 397) % 624] ^ (y >> 1) ^ (0x9908B0DF if (y & 1) else 0)
-            self.idx = 0
-        y = self.mt[self.idx]
+        k = self.idx
         self.idx += 1
+        if k < _RNG_N - _RNG_M:
+            seed = self.seed
+            y = (seed * _RNG_POWERS[k] & 0x80000000) | (seed * _RNG_POWERS[k + 1] & 0x7FFFFFFF)
+            y = (seed * _RNG_POWERS[k + _RNG_M] & 0xFFFFFFFF) ^ (y >> 1) ^ (0x9908B0DF if (y & 1) else 0)
+        else:
+            if self.mt is None or k % _RNG_N == 0:
+                self._twist()
+            y = self.mt[k % _RNG_N]
         y ^= y >> 11
         y ^= (y << 7) & 0x9D2C5680
         y ^= (y << 15) & 0xEFC60000
@@ -349,6 +372,24 @@ class _GameRng:
 
     def range(self, a: float, b: float) -> float:
         return a + float(self.next_u32()) * 2.3283064365386963e-10 * (b - a)
+
+
+def _first_draws(seeds: np.ndarray) -> np.ndarray:
+    """`_GameRng(seed).range(0.0, 1.0)` for every seed of a uint64 array."""
+    s = seeds & np.uint64(0xFFFFFFFF)
+    s = np.where(s == 0, np.uint64(0x1105), s)
+    low32 = np.uint64(0xFFFFFFFF)
+
+    def word(i: int) -> np.ndarray:
+        return (s * np.uint64(_RNG_POWERS[i])) & low32
+
+    y = (word(0) & np.uint64(0x80000000)) | (word(1) & np.uint64(0x7FFFFFFF))
+    y = word(_RNG_M) ^ (y >> np.uint64(1)) ^ np.where(y & np.uint64(1), np.uint64(0x9908B0DF), np.uint64(0))
+    y ^= y >> np.uint64(11)
+    y ^= (y << np.uint64(7)) & np.uint64(0x9D2C5680)
+    y ^= (y << np.uint64(15)) & np.uint64(0xEFC60000)
+    y ^= y >> np.uint64(18)
+    return (y & low32).astype(np.float64) * 2.3283064365386963e-10
 
 
 def _decode_ma2l_ground_layers(data: bytes, terrain: TerrainData) -> None:
@@ -430,7 +471,7 @@ def load_map(
     wdf_path: str,
     catalog: Optional[TemplateCatalog] = None,
     generate_culture: bool = True,
-    max_culture_instances: int = 12000,
+    max_culture_instances: int = 6000,
 ) -> MapData:
     """Load a complete MechAssault 2 map (.wdf) from `source`."""
     if catalog is None:
@@ -707,6 +748,9 @@ def _generate_culture(
     if sx <= 0.0 or sz <= 0.0:
         return
 
+    if max_instances <= 0:
+        return
+
     layers = min(64, max(0, tinfo_obj.i32("culturenBitfields", 16)))
     count_total = 0
 
@@ -767,66 +811,72 @@ def _generate_culture(
 
             nx_cells = int(math.floor(sx / cell_w))
             nz_cells = int(math.floor(sz / cell_h))
-            for gz in range(nz_cells):
-                cz = (gz + 0.5) * cell_h
-                mz = min(ch - 1, max(0, int(cz / sz * ch)))
-                for gx in range(nx_cells):
-                    cx = (gx + 0.5) * cell_w
-                    mx = min(cw - 1, max(0, int(cx / sx * cw)))
-                    level = (int(cmap[mz, mx]) >> shift) & top_val
-                    if level == 0:
-                        continue
-                    rng = _GameRng(((gx & 0xFFFFFFFF) << 16) ^ (gz & 0xFFFFFFFF))
-                    n_f = per_cell * float(level) / float(top_val)
-                    r0 = rng.range(0.0, 1.0)
-                    cnt = int(n_f) + (1 if (n_f - float(int(n_f))) > r0 else 0)
-                    if snap:
-                        cnt = min(cnt, 1)
-                    for _ in range(cnt):
-                        if snap:
-                            px = (gx + 0.001) * cell_w
-                            pz = (gz + 0.001) * cell_h
-                        else:
-                            px = gx * cell_w + rng.range(0.001, 0.999) * cell_w
-                            pz = gz * cell_h + rng.range(0.001, 0.999) * cell_h
-                        nx, ny, nz = terrain.normal_at(px, pz)
-                        slope = math.degrees(math.acos(min(1.0, max(-1.0, ny))))
-                        if slope < min_slope or slope > max_slope:
-                            continue
-                        yaw = rng.range(0.0, math.tau) if random_rot else 0.0
-                        sc = 1.0 + rng.range(-scale_range, scale_range)
-                        cy, sy = math.cos(yaw), math.sin(yaw)
-                        yx, yy, yz = 0.0, 1.0, 0.0
-                        zx, zy, zz = sy, 0.0, cy
-                        if align:
-                            yx, yy, yz = nx, ny, nz
-                            dot_zy = zx * yx + zz * yz
-                            zx -= yx * dot_zy
-                            zy -= yy * dot_zy
-                            zz -= yz * dot_zy
-                            zl = max(1e-4, math.sqrt(zx * zx + zy * zy + zz * zz))
-                            zx /= zl
-                            zy /= zl
-                            zz /= zl
-                        xx = yy * zz - yz * zy
-                        xy = yz * zx - yx * zz
-                        xz = yx * zy - yy * zx
+            if nx_cells <= 0 or nz_cells <= 0:
+                continue
 
-                        py = terrain.height_at(px, pz)
-                        map_data.culture_instances.append(
-                            CultureInstance(
-                                name=tname,
-                                template_uid=templ_uid,
-                                model_path=tpl.model,
-                                mtb_path=tpl.mtb,
-                                pos=(px, py, pz),
-                                basis_x=(xx, xy, xz),
-                                basis_y=(yx, yy, yz),
-                                basis_z=(zx, zy, zz),
-                                scale=sc,
-                            )
+            # Most cells grow nothing, so find the ones that do for the whole grid at once
+            gx_all = np.arange(nx_cells, dtype=np.int64)
+            gz_all = np.arange(nz_cells, dtype=np.int64)
+            mx = np.clip(((gx_all + 0.5) * cell_w / sx * cw).astype(np.int64), 0, cw - 1)
+            mz = np.clip(((gz_all + 0.5) * cell_h / sz * ch).astype(np.int64), 0, ch - 1)
+            level = (cmap[np.ix_(mz, mx)].astype(np.int64) >> shift) & top_val
+            wanted = per_cell * level.astype(np.float64) / float(top_val)
+            whole = np.floor(wanted)
+            seeds = (gx_all[None, :].astype(np.uint64) << np.uint64(16)) ^ gz_all[:, None].astype(np.uint64)
+            counts = whole.astype(np.int64) + ((wanted - whole) > _first_draws(seeds))
+            counts[level == 0] = 0
+            if snap:
+                np.minimum(counts, 1, out=counts)
+
+            for gz, gx in np.argwhere(counts > 0).tolist():
+                cnt = int(counts[gz, gx])
+                rng = _GameRng((gx << 16) ^ gz)
+                rng.next_u32()  # the draw that decided `cnt`
+                for _ in range(cnt):
+                    if snap:
+                        px = (gx + 0.001) * cell_w
+                        pz = (gz + 0.001) * cell_h
+                    else:
+                        px = gx * cell_w + rng.range(0.001, 0.999) * cell_w
+                        pz = gz * cell_h + rng.range(0.001, 0.999) * cell_h
+                    nx, ny, nz = terrain.normal_at(px, pz)
+                    slope = math.degrees(math.acos(min(1.0, max(-1.0, ny))))
+                    if slope < min_slope or slope > max_slope:
+                        continue
+                    yaw = rng.range(0.0, math.tau) if random_rot else 0.0
+                    sc = 1.0 + rng.range(-scale_range, scale_range)
+                    cy, sy = math.cos(yaw), math.sin(yaw)
+                    yx, yy, yz = 0.0, 1.0, 0.0
+                    zx, zy, zz = sy, 0.0, cy
+                    if align:
+                        yx, yy, yz = nx, ny, nz
+                        dot_zy = zx * yx + zz * yz
+                        zx -= yx * dot_zy
+                        zy -= yy * dot_zy
+                        zz -= yz * dot_zy
+                        zl = max(1e-4, math.sqrt(zx * zx + zy * zy + zz * zz))
+                        zx /= zl
+                        zy /= zl
+                        zz /= zl
+                    xx = yy * zz - yz * zy
+                    xy = yz * zx - yx * zz
+                    xz = yx * zy - yy * zx
+
+                    py = terrain.height_at(px, pz)
+                    map_data.culture_instances.append(
+                        CultureInstance(
+                            name=tname,
+                            template_uid=templ_uid,
+                            model_path=tpl.model,
+                            mtb_path=tpl.mtb,
+                            pos=(px, py, pz),
+                            basis_x=(xx, xy, xz),
+                            basis_y=(yx, yy, yz),
+                            basis_z=(zx, zy, zz),
+                            scale=sc,
                         )
-                        count_total += 1
-                        if count_total >= max_instances:
-                            map_data.warnings.append(f"Culture scatter capped at {max_instances} instances")
-                            return
+                    )
+                    count_total += 1
+                    if count_total >= max_instances:
+                        map_data.warnings.append(f"Culture scatter capped at {max_instances} instances")
+                        return

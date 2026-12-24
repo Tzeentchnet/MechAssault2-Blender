@@ -44,7 +44,8 @@ def cubemap_to_equirectangular(faces: list[np.ndarray], out_w: int = 512, out_h:
 
     u = (np.arange(out_w, dtype=np.float32) + 0.5) / float(out_w)
     v = (np.arange(out_h, dtype=np.float32) + 0.5) / float(out_h)
-    phi = (u - 0.5) * (2.0 * np.pi)       # [-pi, pi]
+    # Blender's Environment Texture maps direction (x, y, z) to u = 0.5 - atan2(y, x) / 2pi
+    phi = (0.5 - u) * (2.0 * np.pi)       # [pi, -pi]
     theta = (0.5 - v) * np.pi             # [pi/2, -pi/2] (top = +Z_bl = +Y_ma2)
 
     cos_t = np.cos(theta)[:, None]

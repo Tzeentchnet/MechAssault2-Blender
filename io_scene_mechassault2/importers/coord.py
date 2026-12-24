@@ -5,7 +5,7 @@ import math
 from typing import Optional, Sequence, Tuple
 
 import numpy as np
-from mathutils import Euler, Matrix, Quaternion, Vector
+from mathutils import Matrix, Quaternion, Vector
 
 # Basis swap matrix C: swaps Y and Z axes (C = C^-1 = C^T, det(C) = -1).
 SWAP_YZ = Matrix((
@@ -64,17 +64,6 @@ def mat4_row_to_blender(m16: Sequence[float], scale: float = 1.0) -> Matrix:
     return SWAP_YZ @ m_col @ SWAP_YZ
 
 
-def mat4_col_to_blender(m4x4: Sequence[Sequence[float]], scale: float = 1.0) -> Matrix:
-    """Convert a 4x4 column-vector MA2 matrix to Blender Matrix."""
-    m_col = Matrix((
-        (m4x4[0][0], m4x4[0][1], m4x4[0][2], m4x4[0][3] * scale),
-        (m4x4[1][0], m4x4[1][1], m4x4[1][2], m4x4[1][3] * scale),
-        (m4x4[2][0], m4x4[2][1], m4x4[2][2], m4x4[2][3] * scale),
-        (m4x4[3][0], m4x4[3][1], m4x4[3][2], m4x4[3][3]),
-    ))
-    return SWAP_YZ @ m_col @ SWAP_YZ
-
-
 def quat_xyzw_to_blender(qx: float, qy: float, qz: float, qw: float) -> Quaternion:
     """Convert an MA2 quaternion (x, y, z, w) to a Blender Quaternion (w, x, y, z).
 
@@ -85,44 +74,6 @@ def quat_xyzw_to_blender(qx: float, qy: float, qz: float, qw: float) -> Quaterni
     q = Quaternion((qw, -qx, -qz, -qy))
     q.normalize()
     return q
-
-
-def mat_from_srt_ma2(
-    scale: Sequence[float],
-    axis: Sequence[float],
-    angle: float,
-    pos: Sequence[float],
-) -> Tuple[float, ...]:
-    """Build a 16-float row-vector MA2 local matrix from scale, axis-angle (radians), and pos.
-
-    Matches editor/models/src/geometry.cpp::MatFromSRT.
-    """
-    ax, ay, az = float(axis[0]), float(axis[1]), float(axis[2])
-    length = math.sqrt(ax * ax + ay * ay + az * az)
-    if length < 1e-8:
-        ax, ay, az = 1.0, 0.0, 0.0
-        angle = 0.0
-    else:
-        ax /= length
-        ay /= length
-        az /= length
-    c = math.cos(angle)
-    s = math.sin(angle)
-    t = 1.0 - c
-    r = (
-        (t * ax * ax + c, t * ax * ay - s * az, t * ax * az + s * ay),
-        (t * ax * ay + s * az, t * ay * ay + c, t * ay * az - s * ax),
-        (t * ax * az - s * ay, t * ay * az + s * ax, t * az * az + c),
-    )
-    out = [0.0] * 16
-    for i in range(3):
-        for j in range(3):
-            out[i * 4 + j] = float(scale[i]) * r[j][i]
-    out[12] = float(pos[0])
-    out[13] = float(pos[1])
-    out[14] = float(pos[2])
-    out[15] = 1.0
-    return tuple(out)
 
 
 def entity_matrix_to_blender(

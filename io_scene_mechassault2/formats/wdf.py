@@ -86,6 +86,12 @@ _BASE_KNOWN_NAMES = [
     "MASnatchItDataCore", "MACinema", "MACollectionArea", "MALevelStart", "MAPathDB",
     "MATree", "MATreeGroup", "MADecal", "MARoad", "MARoadGroup", "MACrateGenerator",
     "MAMissionTypeGroup", "MAWaypointGroup", "MAWaypoint", "MASpawner",
+    # Mission scripting & AI classes (never placed in the world)
+    "MAAIGroup", "MAActionAI", "MAActionAttribute", "MAActionCamera", "MAActionDropShip",
+    "MAActionGameCondition", "MAActionMissionVariableSet", "MAActionMoeEFX", "MAActionNation",
+    "MAActionPopupMenu", "MAActionRemoveEntity", "MAActionResponse", "MAActionShow", "MAActionSound",
+    "MAAttack", "MADefend", "MAEvent", "MAFollow", "MAInput", "MAPatrol", "MATriggerDestroyed",
+    "MATriggerNationRadius",
 ]
 
 KNOWN_WDF_NAMES: Dict[int, str] = {wdf_key(n): n for n in _BASE_KNOWN_NAMES}
@@ -97,10 +103,6 @@ for _b in range(16):
 # Special binary-only key for culture map (MATerrainInfo)
 K_CULTURE_MAP = 0x89FB5118
 
-
-def register_known_names(names: List[str]) -> None:
-    for n in names:
-        KNOWN_WDF_NAMES.setdefault(wdf_key(n), n)
 
 
 def known_wdf_name(key: int) -> Optional[str]:

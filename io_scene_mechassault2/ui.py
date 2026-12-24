@@ -12,10 +12,10 @@ from bpy.props import (
 )
 
 
-def _on_category_update(self, context: bpy.types.Context) -> None:
-    from .operators import on_browser_category_changed
+def _on_list_changed(self, _context: bpy.types.Context) -> None:
+    from .operators import refresh_browser_items
 
-    on_browser_category_changed(self, context)
+    refresh_browser_items(self)
 
 
 class MA2BrowserItem(bpy.types.PropertyGroup):
@@ -36,6 +36,7 @@ class MA2BrowserSettings(bpy.types.PropertyGroup):
         description="Path to MechAssault 2 game_files directory, .mgf archive, or Xbox .iso / .xiso.iso image",
         subtype="FILE_PATH",
         default="",
+        update=_on_list_changed,
     )
     category: EnumProperty(
         name="Category",
@@ -47,7 +48,7 @@ class MA2BrowserSettings(bpy.types.PropertyGroup):
             ("TEXTURES", "Textures", "Browse MGIc .tif textures"),
         ],
         default="MAPS",
-        update=_on_category_update,
+        update=_on_list_changed,
     )
     cache_status: StringProperty(name="Cache Status", default="")
     search_filter: StringProperty(name="Filter", default="")

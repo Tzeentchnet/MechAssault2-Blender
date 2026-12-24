@@ -920,7 +920,15 @@ def build_synthetic_workspace(base_dir: Path) -> Dict[str, Path]:
     indx_box = build_indx_file([0, 1, 2, 0, 2, 3])
 
     gr2_bytes = build_synthetic_gr2(("Pelvis", "Spine"), include_animation=True, use_d4n8=False)
-    anm_text = "anim_walk\t../Anims/Walk.gr2\t0.5\t1\n"
+    # Retail .anm layout; the second path is archive-root-relative without a leading slash, as a few are
+    anm_text = (
+        "num_animations = 4\n\n"
+        '[animation1]\nname = "base"\nanimation = "..\\Anims\\Walk.gr2"\nloop_count = 1\nprimary = false\n'
+        "synch_point = 0.5\nbone_weight = Pelvis, 1.0\nbone_weight = Spine, 0.5\n\n"
+        '[animation2]\nname = "run"\nanimation = "Anims/Run.gr2"\nloop_count = -1\nprimary = true\n\n'
+        '[animation3]\nname = "back"\nanimation = "Anims/Run.gr2"\nloop_count = -1\nreversed = true\n\n'
+        '[animation4]\nname = "run_again"\nanimation = "Anims/Run.gr2"\nloop_count = -1\n'
+    )
 
     mgmodel_xml = """<model>
   <material_complex name="HullMat" diffuse="255,255,255" opacity="1.0"
@@ -942,6 +950,7 @@ def build_synthetic_workspace(base_dir: Path) -> Dict[str, Path]:
             <bone name="Pelvis"/>
             <bone name="Spine"/>
             <mesh name="HullMesh"/>
+            <shadow_mesh name="LowLodMesh"/>
           </node_skinned>
           <node_geom name="LowHullNode" position="0,0,0">
             <mesh name="LowLodMesh"/>
@@ -953,6 +962,8 @@ def build_synthetic_workspace(base_dir: Path) -> Dict[str, Path]:
       </node_geom>
       <node_light name="Headlight" position="0,2,1" light_type="spot" light_color="255,200,150"
                   light_inner_radius="2.0" light_outer_radius="12.0" light_inner_angle="20.0" light_outer_angle="45.0"/>
+      <node_light name="PinLight" position="0,1,0" light_type="fake" light_color="255,0,0" light_outer_radius="1.0"/>
+      <node_light name="ShockLight" position="0,1,0" light_type="point" light_color="0,0,255" light_outer_radius="9.0"/>
     </children>
   </node_anim>
 </model>""".encode("utf-8")
@@ -960,6 +971,7 @@ def build_synthetic_workspace(base_dir: Path) -> Dict[str, Path]:
     # MTB hiding "HiddenWing" & tinting "PelvisMeshNode"
     mtb_bytes = build_wdf([
         ("MAModSubObjectShow", [wdf_prop_str("SubObjectName", "HiddenWing"), wdf_prop_i32("Enable", 0)]),
+        ("MAModSubObjectShow", [wdf_prop_str("SubObjectName", "ShockLight"), wdf_prop_i32("Enable", 0)]),
         (
             "MAModMechHeatSink",
             [
@@ -982,7 +994,19 @@ child = LegacyBody.NODE
 type = NODE
 position = 0, 1, 0
 mesh = Box.mesh
+num_children = 1
+
+[Lamp]
+type = LIGHT
+position = 0, 2, 0
 num_children = 0
+light_type = point
+light_on = yes
+light_color = 255, 0, 0
+light_inner_radius = 0.5
+light_radius = 10.0
+light_lightmap = yes
+light_lightmap_max_radius = 12.0
 """.encode("utf-8")
 
     legacy_mesh = """[mesh]
@@ -1157,12 +1181,23 @@ ZRepeat = 2.0
             "MAPointLight",
             [
                 wdf_prop_u32("UID", 9),
-                wdf_prop_u32("sibling", 100),
+                wdf_prop_u32("sibling", 11),
                 wdf_prop_str("Description", "StreetLamp"),
                 wdf_prop_i32("LightOn", 1),
                 wdf_prop_vec3("CorporalPos", 12.0, 4.0, 12.0),
                 wdf_prop_u32("LightColor", 0xFFFFAA44, PropType.COLOR),
                 wdf_prop_f32("LightRadius", 15.0),
+            ],
+        ),
+        (
+            "MABuilding",
+            [
+                wdf_prop_u32("UID", 11),
+                wdf_prop_u32("sibling", 100),
+                wdf_prop_str("Description", "Trigger_Block"),
+                wdf_prop_str("Corporal3DObj", "Models/Prop.MGMODEL"),
+                wdf_prop_vec3("CorporalPos", 5.0, 0.0, 5.0),
+                wdf_prop_i32("VisibleEntity", 0),
             ],
         ),
         (
@@ -1220,6 +1255,7 @@ GameType = Destruction
             "Models/MechSkel.gr2": gr2_bytes,
             "Models/MechAnims.anm": anm_text.encode("utf-8"),
             "Anims/Walk.gr2": gr2_bytes,
+            "Anims/Run.gr2": gr2_bytes,
             "Models/Legacy.NODE": legacy_root_node,
             "Models/LegacyBody.NODE": legacy_body_node,
             "Models/Box.mesh": legacy_mesh,

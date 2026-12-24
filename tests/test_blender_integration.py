@@ -7,9 +7,10 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 
 import bpy
-from mathutils import Matrix
+from mathutils import Matrix, Vector
 
 # Ensure repository root is importable when launched via `blender --python`
 _REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -19,7 +20,12 @@ if str(_REPO_ROOT) not in sys.path:
 import io_scene_mechassault2
 from io_scene_mechassault2.formats.index_cache import index_file_for_source
 from io_scene_mechassault2.formats.mgf import MGFArchive
-from tests.test_fixtures import build_synthetic_legacy_gr2, build_synthetic_workspace, write_synthetic_xiso
+from tests.test_fixtures import (
+    build_synthetic_gr2,
+    build_synthetic_legacy_gr2,
+    build_synthetic_workspace,
+    write_synthetic_xiso,
+)
 
 
 def reset_scene() -> None:
@@ -127,6 +133,11 @@ def test_model_mgmodel(ws_dir: Path, loose: dict[str, Path]) -> None:
     spot = next((o for o in bpy.data.objects if o.type == "LIGHT" and "Headlight" in o.name), None)
     assert spot is not None and spot.data.type == "SPOT", "Expected Headlight SPOT object"
 
+    # The "fake" light comes in hidden; the one Mech.mtb switches off does not come in at all
+    pin = bpy.data.objects.get("PinLight")
+    assert pin is not None and pin.hide_get() and pin.hide_render and not spot.hide_get()
+    assert "ShockLight" not in obj_names, obj_names
+
     # Complex material + Mix RGBA link verification
     hull_mat = next((m for m in me.materials if m is not None), None)
     assert hull_mat is not None, "Expected HullMat assigned to mesh"
@@ -138,6 +149,10 @@ def test_model_mgmodel(ws_dir: Path, loose: dict[str, Path]) -> None:
     assert len(act.slots) >= 1 and arm.animation_data.action_slot is not None
     fcurves = get_action_fcurves(act, arm.animation_data.action_slot)
     assert len(fcurves) >= 10, f"Expected location+quat+scale F-curves, got {len(fcurves)}"
+
+    # Clips carry the names and loop flags of the .anm set, and its primary clip is the active one
+    assert {a.name: a.use_cyclic for a in bpy.data.actions} == {"base": False, "run": True, "back": True}
+    assert act.name == "run", act.name
     print("[PASS] MGMODEL Import (Skinning, UV0+UV1, VCol, Lights, MTB, Complex Mat, Slotted Action)")
 
 
@@ -155,7 +170,134 @@ def test_model_legacy_node(loose: dict[str, Path]) -> None:
     assert mesh_obj is not None and len(mesh_obj.data.polygons) == 2
     assert len(mesh_obj.data.materials) >= 1 and mesh_obj.data.materials[0] is not None
     assert_mix_rgba_links(mesh_obj.data.materials[0])
-    print("[PASS] Legacy .NODE Import (ANIMNODE redirect + .mesh/.mat + swizzled texture)")
+    lamp = bpy.data.objects.get("Lamp")
+    assert lamp is not None and lamp.type == "LIGHT" and lamp.data.type == "POINT"
+    assert (lamp.matrix_world.translation - Vector((0.0, 0.0, 3.0))).length < 1e-5, lamp.matrix_world.translation
+    print("[PASS] Legacy .NODE Import (ANIMNODE redirect + .mesh/.mat + swizzled texture + light)")
+
+
+def test_shadow_meshes_and_multiple_files(loose: dict[str, Path], loose_tex: Path) -> None:
+    reset_scene()
+    assert bpy.ops.import_scene.mechassault2_model(
+        filepath=str(loose["Models/Mech.MGMODEL"]), include_shadow_meshes=True, import_materials=False
+    ) == {"FINISHED"}
+    shown = {o.data.name: not o.hide_get() for o in bpy.data.objects if o.type == "MESH"}
+    assert shown == {"HullMesh": True, "LowLodMesh": False}, shown
+    assert bpy.context.view_layer.objects.active.type == "ARMATURE"
+
+    # Several files at once, as the file browser and drag and drop pass them; one bad file is reported
+    # without stopping the others
+    reset_scene()
+    models = loose["Models/Mech.MGMODEL"].parent
+    names = [{"name": "Mech.MGMODEL"}, {"name": "Legacy.NODE"}]
+    assert bpy.ops.import_scene.mechassault2_model(directory=str(models), files=names) == {"FINISHED"}
+    assert sum(o.type == "ARMATURE" for o in bpy.data.objects) == 2
+    reset_scene()
+    try:
+        bpy.ops.import_image.mechassault2_texture(
+            directory=str(loose_tex.parent), files=[{"name": "absent.tif"}, {"name": loose_tex.name}]
+        )
+        raise AssertionError("the missing file was not reported")
+    except RuntimeError as exc:
+        assert "absent.tif" in str(exc), exc
+    assert [im.name for im in bpy.data.images] == [loose_tex.name]
+    print("[PASS] Hidden Shadow Meshes & Multi-File Import")
+
+
+def test_shading_details(common_mgf: Path) -> None:
+    """Cubemap orientation, per-axis mirroring, and vertex colours on shared materials."""
+    from dataclasses import replace
+
+    import numpy as np
+    from io_scene_mechassault2.formats.mgf import ArchiveSet, AssetSource
+    from io_scene_mechassault2.formats.model import MaterialDef, TextureSlot, load_model
+    from io_scene_mechassault2.importers.material_builder import build_model_material
+    from io_scene_mechassault2.importers.model_builder import ModelImportSettings, build_model_in_blender
+    from io_scene_mechassault2.importers.texture_builder import TextureLibrary, cubemap_to_equirectangular
+
+    # Faces are +X, -X, +Y, -Y, +Z, -Z in MA2 space, i.e. +X, -X, +Z, -Z, +Y, -Y in Blender's
+    reset_scene()
+    faces = [np.full((4, 4, 4), i, dtype=np.uint8) for i in range(6)]
+    equirect = cubemap_to_equirectangular(faces, out_w=64, out_h=32)
+    for face, (x, y, z) in enumerate(((1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1), (0, 1, 0), (0, -1, 0))):
+        u = 0.5 - math.atan2(y, x) / math.tau  # how Blender's Environment Texture looks a direction up
+        v = 0.5 - math.asin(z) / math.pi  # from the top row down
+        got = equirect[min(31, int(v * 32)), int(u * 64) % 64, 0]
+        assert got == face, f"direction {(x, y, z)} shows cube face {got}, expected {face}"
+
+    archives = ArchiveSet()
+    archives.add(common_mgf)
+    try:
+        source = AssetSource(archive_set=archives)
+        tex_lib = TextureLibrary(source)
+        for tiling, extension, folded in (
+            ("U_WRAP | V_WRAP", "REPEAT", None),
+            ("U_MIRROR | V_MIRROR", "MIRROR", None),
+            ("U_CLAMP | V_CLAMP", "EXTEND", None),
+            ("U_MIRROR | V_WRAP", "REPEAT", "X"),
+            ("U_WRAP | V_MIRROR", "REPEAT", "Y"),
+        ):
+            slot = TextureSlot(slot="basetexture", path="Textures/mech_diff.tif", found=True, tiling=tiling)
+            nodes = build_model_material(MaterialDef(name=tiling, textures=[slot]), tex_lib).node_tree.nodes
+            tex = next(n for n in nodes if n.bl_idname == "ShaderNodeTexImage")
+            assert tex.extension == extension, (tiling, tex.extension)
+            folds = [n for n in nodes if n.bl_idname == "ShaderNodeMath" and n.operation == "PINGPONG"]
+            assert len(folds) == (1 if folded else 0), tiling
+            if folded:
+                assert folds[0].outputs["Value"].links[0].to_socket.name == folded, tiling
+
+        # A mesh without vertex colours must not get the material that multiplies by them
+        model = load_model(source, "Models/Mech.MGMODEL")
+        model.meshes.append(replace(model.meshes[0], name="Plain", colors=None))
+        build_model_in_blender(model, source, tex_lib, ModelImportSettings())
+        mats = {o.data.name: o.data.materials[0] for o in bpy.data.objects if o.type == "MESH"}
+        reads_colours = {
+            name: any(n.bl_idname == "ShaderNodeVertexColor" for n in mat.node_tree.nodes) for name, mat in mats.items()
+        }
+        assert reads_colours == {"HullMesh": True, "Plain": False}, reads_colours
+    finally:
+        archives.close()
+    print("[PASS] Cubemap Orientation, Texture Tiling & Vertex Colour Materials")
+
+
+def test_clip_on_existing_rig() -> None:
+    """A clip file without a skeleton fills its missing curves from the rest pose stored on the rig."""
+    from dataclasses import replace
+
+    import numpy as np
+    from io_scene_mechassault2.formats.gr2 import parse_gr2
+    from io_scene_mechassault2.importers.animation_builder import (
+        GR2_REST_LOCAL_PROP,
+        build_action,
+        build_armature,
+    )
+
+    reset_scene()
+    gr2 = parse_gr2(build_synthetic_legacy_gr2())
+    skel, anim = gr2.skeletons[0], gr2.animations[0]
+    arm, _ = build_armature(skel, name="Rig")
+    group = anim.track_groups[0]
+    for missing in ({"position": None}, {"orientation": None}, {"scale_shear": None}):
+        gaps = [replace(t, **missing) for t in group.transform_tracks]
+        clip = replace(anim, track_groups=[replace(group, transform_tracks=gaps)])
+
+        def pose(skeleton) -> np.ndarray:
+            action = build_action(arm, clip, skeleton=skeleton, push_to_nla=False)
+            arm.animation_data.action, arm.animation_data.action_slot = action, action.slots[0]
+            bpy.context.scene.frame_set(8)
+            bpy.context.view_layer.update()
+            return np.array([np.array(pb.matrix) for pb in arm.pose.bones])
+
+        expected = pose(skel)
+        assert np.allclose(pose(None), expected, atol=1e-5), f"stored rest differs without {missing}"
+        # Joints added from a model store no Granny rest: theirs comes from the bones' rest matrices
+        saved = {b.name: list(b[GR2_REST_LOCAL_PROP]) for b in arm.data.bones}
+        for b in arm.data.bones:
+            del b[GR2_REST_LOCAL_PROP]
+        assert np.allclose(pose(None), expected, atol=1e-4), f"derived rest differs without {missing}"
+        for b in arm.data.bones:
+            b[GR2_REST_LOCAL_PROP] = saved[b.name]
+    print("[PASS] Clip Without Skeleton Applied to an Existing Rig")
 
 
 def test_animation_gr2(loose_gr2: Path) -> None:
@@ -322,8 +464,79 @@ def test_vectorized_transforms_match_mathutils() -> None:
     print("[PASS] Vectorized GR2 transforms match mathutils")
 
 
+def test_skeleton_only_gr2(tmp: Path) -> None:
+    """A file with only a skeleton imports as a rig, and is reported when it is used as a clip."""
+    from io_scene_mechassault2.formats.model import AnimClipRef
+    from io_scene_mechassault2.importers.animation_builder import build_clips
+
+    path = tmp / "Skeleton.gr2"
+    path.write_bytes(build_synthetic_gr2(include_animation=False))
+    reset_scene()
+    assert bpy.ops.import_scene.mechassault2_animation(filepath=str(path)) == {"FINISHED"}
+    rig = bpy.context.view_layer.objects.active
+    assert rig is not None and rig.type == "ARMATURE" and not bpy.data.actions
+
+    try:
+        bpy.ops.import_scene.mechassault2_animation(filepath=str(path))
+        raise AssertionError("importing a skeleton as a clip reported success")
+    except RuntimeError as exc:
+        assert "holds no animation" in str(exc), exc
+
+    files = {"Base.gr2": path.read_bytes(), "Walk.gr2": build_synthetic_gr2()}
+    source = type("Files", (), {"read": staticmethod(files.__getitem__)})()
+    actions, warnings = build_clips(rig, [AnimClipRef(name=n[:-4], path=n) for n in files], source)
+    assert [x.name for x in actions] == ["Walk"], actions
+    assert warnings == ["Base.gr2 holds no animation"], warnings
+    print("[PASS] Skeleton-Only GR2")
+
+
+def test_reversed_clip() -> None:
+    """A reversed clip shows, at every frame, the pose the forward clip has as far from its other end."""
+    from dataclasses import replace
+
+    import numpy as np
+    from io_scene_mechassault2.formats.gr2 import parse_gr2
+    from io_scene_mechassault2.importers.animation_builder import build_action, build_armature
+
+    reset_scene()
+    gr2 = parse_gr2(build_synthetic_legacy_gr2())
+    skel, anim = gr2.skeletons[0], gr2.animations[0]
+    arm, _ = build_armature(skel, name="Rig")
+
+    def poses(clip, frames, reverse: bool) -> list:
+        action = build_action(arm, clip, skeleton=skel, push_to_nla=False, reverse=reverse)
+        arm.animation_data.action, arm.animation_data.action_slot = action, action.slots[0]
+        out = []
+        for f in frames:
+            bpy.context.scene.frame_set(int(f), subframe=f % 1.0)
+            bpy.context.view_layer.update()
+            out.append([np.array(pb.matrix) for pb in arm.pose.bones])
+        return out
+
+    frames = [1, 4, 9, 16, 24, 31]
+    assert np.allclose(poses(anim, frames, True), poses(anim, [32 - f for f in frames], False), atol=1e-4)
+
+    # Stepped curves hold each value over the same interval, so sample inside the intervals
+    group = anim.track_groups[0]
+    stepped = replace(anim, track_groups=[replace(group, transform_tracks=[
+        replace(t, **{
+            name: replace(c, degree=0, knots=[0.0, 0.3, 1.0], controls=[c.controls[0], c.controls[-1], c.controls[0]])
+            for name in ("position", "orientation", "scale_shear")
+            if (c := getattr(t, name)) is not None and len(c.knots) > 1
+        })
+        for t in group.transform_tracks
+    ])])
+    frames = [1.5, 8.5, 15.5, 21.5, 23.5, 30.5]
+    forward = poses(stepped, [32 - f for f in frames], False)
+    assert not np.allclose(forward[0], forward[-1], atol=1e-3), "the stepped clip does not move"
+    assert np.allclose(poses(stepped, frames, True), forward, atol=1e-4)
+    print("[PASS] Reversed Clips")
+
+
 def test_map_import(loose: dict[str, Path]) -> None:
     reset_scene()
+    user_world = bpy.data.worlds.new("UserWorld")
+    bpy.context.scene.world = user_world
     res = bpy.ops.import_scene.mechassault2_map(
         filepath=str(loose["Multiplay/SynthArena.wdf"]),
         import_terrain=True,
@@ -374,6 +587,13 @@ def test_map_import(loose: dict[str, Path]) -> None:
                 if link.to_node == node and link.to_socket.name in ("A", "B"):
                     assert link.to_socket.type == "RGBA"
 
+    # The scene's own World is kept, not overwritten
+    assert world != user_world and user_world.use_fake_user and bpy.data.worlds.get("UserWorld") == user_world
+
+    # An invisible entity hides everything under it, not only its root
+    block = bpy.data.objects["Trigger_Block"]
+    parts = [block, *block.children_recursive]
+    assert any(o.type == "MESH" for o in parts) and all(o.hide_get() and o.hide_render for o in parts)
     print("[PASS] Map Import (Terrain, SkyDome, Roads, Water, Entities, Culture, Lights, World)")
 
 
@@ -405,7 +625,83 @@ def test_sidebar_browser(ws_dir: Path) -> None:
     props.active_index = mech_idx
     assert bpy.ops.ma2.import_browser_item() == {"FINISHED"}
     assert any(o.type == "MESH" for o in bpy.data.objects)
+    rig = bpy.context.view_layer.objects.active
+    assert rig is not None and rig.type == "ARMATURE"
+
+    # An .anm set brings in all of its clips onto the active rig, at the scale the rig came in at
+    props.category = "ANIMATIONS"
+    props.active_index = next(i for i, it in enumerate(props.items) if it.path.endswith(".anm"))
+    props.scale = 7.0
+    assert bpy.ops.ma2.import_browser_item() == {"FINISHED"}
+    assert {a.name for a in bpy.data.actions} == {"base", "run", "back"}
+    offsets = [
+        k.co.y
+        for fc in get_action_fcurves(bpy.data.actions["base"], bpy.data.actions["base"].slots[0])
+        if fc.data_path.endswith("location")
+        for k in fc.keyframe_points
+    ]
+    assert max(abs(v) for v in offsets) < 7.0, "clip was scaled by the panel's scale, not the rig's"
+    props.scale = 1.0
+
+    # Without a rig or a skeleton there is nothing to animate, which is an error and not a silent success
+    bpy.context.view_layer.objects.active = None
+    from io_scene_mechassault2 import operators
+
+    real_parse = operators.parse_gr2
+    operators.parse_gr2 = lambda data: type("NoSkeleton", (), {"skeletons": [], "animations": []})()
+    try:
+        bpy.ops.ma2.import_browser_item()
+        raise AssertionError("importing a clip with no rig reported success")
+    except RuntimeError as exc:
+        assert "holds no skeleton" in str(exc), exc
+    finally:
+        operators.parse_gr2 = real_parse
+
+    # A source that is not indexed empties the list instead of leaving the previous source's items
+    other = ws_dir.parent / "other_files"
+    other.mkdir()
+    props.game_files_dir = str(other)
+    assert len(props.items) == 0 and "Not indexed" in props.cache_status, props.cache_status
+    props.category = "TEXTURES"
+    assert len(props.items) == 0
+    props.game_files_dir = str(ws_dir)
+    assert len(props.items) >= 5 and all(it.kind == "TEXTURES" for it in props.items)
     print("[PASS] Sidebar MGF Archive Browser Scan & Direct Import")
+
+
+def test_preference_defaults() -> None:
+    """The preferences' scale and packing seed the browser, without overriding values set in the scene."""
+    addon = bpy.context.preferences.addons.new()
+    addon.module = "io_scene_mechassault2"
+    try:
+        from io_scene_mechassault2.operators import _FileImport, apply_browser_defaults
+
+        addon.preferences.default_scale = 0.5
+        addon.preferences.pack_textures = False
+        props = bpy.context.scene.ma2_browser
+        assert (props.scale, props.pack_textures) == (0.5, False)
+
+        class Dialog:  # stands in for an import operator: invoke() needs a window, which headless Blender lacks
+            scale, pack_textures = 1.0, True
+            properties = SimpleNamespace(is_property_set=lambda name: name == "pack_textures")
+            invoke_popup = staticmethod(lambda context: {"RUNNING_MODAL"})
+
+        dialog = Dialog()
+        assert _FileImport.invoke(dialog, bpy.context, None) == {"RUNNING_MODAL"}
+        assert (dialog.scale, dialog.pack_textures) == (0.5, True), "a value passed in must win over the preference"
+        props.scale = 2.0
+        apply_browser_defaults(bpy.context.scene)
+        assert props.scale == 2.0
+        other = bpy.data.scenes.new("Fresh")
+        apply_browser_defaults(other)
+        assert (other.ma2_browser.scale, other.ma2_browser.pack_textures) == (0.5, False)
+        bpy.data.scenes.remove(other)
+        addon.preferences.default_scale = 1.0
+        addon.preferences.pack_textures = True
+        assert (props.scale, props.pack_textures) == (1.0, True)
+    finally:
+        bpy.context.preferences.addons.remove(addon)
+    print("[PASS] Import Defaults From Preferences")
 
 
 def test_xiso_scan_import_and_persistence(iso_path: Path, cache_dir: Path) -> None:
@@ -567,12 +863,18 @@ def main() -> None:
         test_model_mgmodel(ws_dir, loose)
         test_model_legacy_node(loose)
         test_vectorized_transforms_match_mathutils()
+        test_shadow_meshes_and_multiple_files(loose, ws["loose_tex"])
+        test_shading_details(ws["common_mgf"])
         test_animation_gr2(ws["loose_gr2"])
+        test_clip_on_existing_rig()
+        test_skeleton_only_gr2(base)
+        test_reversed_clip()
         test_max_space_rig_and_rigid_parts()
         test_character_skin_binding()
         test_map_import(loose)
         test_texture_import(ws["loose_tex"])
         test_sidebar_browser(ws_dir)
+        test_preference_defaults()
         test_xiso_scan_import_and_persistence(iso_path, cache_dir)
 
         io_scene_mechassault2.unregister()

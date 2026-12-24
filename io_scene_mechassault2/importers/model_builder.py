@@ -1,7 +1,7 @@
 """Blender 5.2 Model builder: node hierarchy, fast NumPy meshes, skinning, lights, and animations."""
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 import math
 from typing import Dict, List, Optional, Tuple
 
@@ -11,9 +11,9 @@ from mathutils import Matrix
 
 from ..formats.gr2 import Gr2Bone, Gr2Skeleton, Gr2Transform, parse_gr2
 from ..formats.mgf import AssetSource
-from ..formats.model import ModelDef, SubMeshDef
+from ..formats.model import AlphaMode, ModelDef, NodeDef, SubMeshDef
 from ..formats.text_utils import file_stem, normalize_path
-from .animation_builder import build_action, build_armature, playback_end_frame
+from .animation_builder import build_armature, build_clips
 from .coord import (
     mat4_row_to_blender,
     normals_to_blender_np,
@@ -30,8 +30,6 @@ class ModelImportSettings:
     import_materials: bool = True
     import_skeleton: bool = True
     import_animations: bool = False
-    apply_mtb: bool = True
-    include_shadow_meshes: bool = False
     include_invisible: bool = False
     all_lods: bool = False
     fps: float = 30.0
@@ -198,7 +196,15 @@ def _skeleton_with_model_joints(skeleton: Gr2Skeleton, model: ModelDef) -> Gr2Sk
                 break
             p = nodes[p].parent
         index_by_lower[low] = len(skeleton.bones) + len(extra)
-        extra.append(Gr2Bone(index=index_by_lower[low], name=nd.name, parent_index=parent_idx, local_transform=Gr2Transform()))
+        extra.append(
+            Gr2Bone(
+                index=index_by_lower[low],
+                name=nd.name,
+                parent_index=parent_idx,
+                local_transform=Gr2Transform(),
+                added_from_model=True,
+            )
+        )
     if not extra:
         return skeleton
     return replace(skeleton, bones=list(skeleton.bones) + extra)
@@ -219,6 +225,12 @@ def _parent_to_bone(
     obj.parent_bone = bone_name
     obj.matrix_parent_inverse = parent_rest.inverted()
     obj.matrix_basis = rest_matrix
+
+
+def hide_object(obj: bpy.types.Object) -> None:
+    """Hide `obj`, already linked to the scene, in the viewport and in renders."""
+    obj.hide_render = True
+    obj.hide_set(True)
 
 
 def build_model_in_blender(
@@ -274,32 +286,56 @@ def build_model_in_blender(
         root_obj.empty_display_size = 0.5 * settings.scale
         target_col.objects.link(root_obj)
 
-    # Build materials (keyed so cached meshes share materials)
-    env_cube = cache.env_cube_path if cache else ""
-    built_materials: List[Optional[bpy.types.Material]] = []
-    if settings.import_materials:
-        for m_idx, mdef in enumerate(model.materials):
-            # Determine if any submesh using this material has vertex colors or tint
-            has_vc = any(sm.material_index == m_idx and sm.colors is not None for sm in model.meshes)
-            tints = [sm.tint for sm in model.meshes if sm.material_index == m_idx]
-            tint = tints[0] if tints else (1.0, 1.0, 1.0)
-            cache_key = (normalize_path(model.path).lower(), m_idx, tint, custom_color, has_vc)
-            if cache is not None and cache_key in cache.materials and cache.materials[cache_key].name in bpy.data.materials:
-                built_materials.append(cache.materials[cache_key])
-            else:
-                bmat = build_model_material(
-                    mdef,
-                    tex_lib,
-                    tint=tint,
-                    custom_color=custom_color,
-                    has_vertex_color=has_vc,
-                    env_cube_path=env_cube,
-                )
-                if cache is not None:
-                    cache.materials[cache_key] = bmat
-                built_materials.append(bmat)
-    else:
-        built_materials = [None] * len(model.materials)
+    materials = cache.materials if cache is not None else {}
+    env_cube = cache.env_cube_path if cache is not None else ""
+    # The .mtb decides which sub-meshes are present and how they are tinted, so it is part of the identity
+    model_key = (normalize_path(model.path).lower(), normalize_path(model.mtb_path).lower())
+
+    def material_for(sm: SubMeshDef) -> Optional[bpy.types.Material]:
+        """Material of `sm`, shared by the sub-meshes that agree on tint and on having vertex colours."""
+        if not settings.import_materials or not (0 <= sm.material_index < len(model.materials)):
+            return None
+        has_vc = sm.colors is not None
+        key = (*model_key, sm.material_index, sm.tint, custom_color, has_vc)
+        if key not in materials:
+            materials[key] = build_model_material(
+                model.materials[sm.material_index],
+                tex_lib,
+                tint=sm.tint,
+                custom_color=custom_color,
+                has_vertex_color=has_vc,
+                env_cube_path=env_cube,
+            )
+        return materials[key]
+
+    def add_mesh(sm_idx: int, sm: SubMeshDef, name: str, parent: bpy.types.Object, local: Matrix) -> bpy.types.Object:
+        """Create and link the object of one sub-mesh; hidden sub-meshes (shadow hulls) come in hidden."""
+        mkey = (*model_key, sm_idx, custom_color)
+        shared = cache is not None and not sm.skinned
+        if shared and mkey in cache.meshes:
+            mesh = cache.meshes[mkey]
+        else:
+            mesh = _create_blender_mesh(sm, sm.name or name, material_for(sm), settings.scale)
+            if shared:
+                cache.meshes[mkey] = mesh
+        obj = bpy.data.objects.new(name, mesh)
+        target_col.objects.link(obj)
+        if sm.skinned and arm_obj is not None and skeleton is not None:
+            obj.parent = arm_obj
+            obj.matrix_local = mat4_row_to_blender(sm.transform, scale=settings.scale)
+            _assign_skin_weights(obj, sm, skeleton, arm_obj)
+            mod = obj.modifiers.new(name="Armature", type="ARMATURE")
+            mod.object = arm_obj
+        else:
+            obj.parent = parent
+            obj.matrix_local = local
+        if not sm.visible:
+            hide_object(obj)
+        return obj
+
+    def is_wanted(sm: SubMeshDef) -> bool:
+        additive = 0 <= sm.material_index < len(model.materials) and model.materials[sm.material_index].alpha is AlphaMode.ADDITIVE
+        return not (hide_additive and additive)
 
     # Group meshes by node_index
     meshes_by_node: Dict[int, List[Tuple[int, SubMeshDef]]] = {}
@@ -314,30 +350,37 @@ def build_model_in_blender(
         if bone_name is not None:
             _parent_to_bone(obj, arm_obj, bone_name, mat4_row_to_blender(nd.world, scale=settings.scale))
 
+    def is_hidden(nd: NodeDef) -> bool:
+        return not nd.turned_on or nd.hidden_by_mtb or (nd.lod > 0 and not settings.all_lods)
+
+    def is_lit(nd: NodeDef) -> bool:
+        return nd.light is not None and (settings.include_invisible or (nd.light.on and not is_hidden(nd)))
+
     # Joint nodes whose subtree holds no mesh or light are fully represented by their armature bone;
     # an Empty for each would only duplicate the skeleton (nodes are listed parent-first)
-    has_content = [ni in meshes_by_node or nd.is_light for ni, nd in enumerate(model.nodes)]
+    has_content = [ni in meshes_by_node or is_lit(nd) for ni, nd in enumerate(model.nodes)]
+    has_children = [False] * len(model.nodes)
     for ni in range(len(model.nodes) - 1, -1, -1):
         p = model.nodes[ni].parent
-        if has_content[ni] and 0 <= p < ni:
-            has_content[p] = True
+        if 0 <= p < ni:
+            has_children[p] = True
+            has_content[p] = has_content[p] or has_content[ni]
 
     for ni, nd in enumerate(model.nodes):
         if not has_content[ni] and (nd.name or "").lower() in bone_for_node:
             continue
-        if not settings.include_invisible and (not nd.turned_on or nd.hidden_by_mtb or (nd.lod > 0 and not settings.all_lods)):
-            # Still create parent Empty if needed by visible descendants, else skip
-            has_mesh = ni in meshes_by_node
-            if not has_mesh and not nd.is_light:
-                # Create lightweight Empty only if children exist
-                has_child = any(c.parent == ni for c in model.nodes[ni + 1:])
-                if not has_child:
-                    continue
+        lit = is_lit(nd)
+        if ni not in meshes_by_node and not lit and not has_children[ni]:
+            # Nothing to show and nothing to carry
+            if nd.is_light or (is_hidden(nd) and not settings.include_invisible):
+                continue
 
         parent_obj = node_objs[nd.parent] if (0 <= nd.parent < len(node_objs) and node_objs[nd.parent] is not None) else root_obj
         local_mat = mat4_row_to_blender(nd.local, scale=settings.scale)
 
-        if nd.is_light and nd.light is not None:
+        node_meshes = [(i, sm) for i, sm in meshes_by_node.get(ni, []) if is_wanted(sm)]
+        deformed = False  # skinned meshes follow the bones through their modifier, not as bone children
+        if lit:
             ld = nd.light
             ltype = "SPOT" if ld.spot else "POINT"
             ldata = bpy.data.lights.new(name=nd.name or f"Light_{ni}", type=ltype)
@@ -347,126 +390,42 @@ def build_model_in_blender(
                 ldata.spot_size = math.radians(max(1.0, min(179.0, ld.outer_angle * 2.0 or 60.0)))
                 if ld.outer_angle > 0.0:
                     ldata.spot_blend = max(0.0, min(1.0, 1.0 - ld.inner_angle / ld.outer_angle))
-            lobj = bpy.data.objects.new(nd.name or f"Light_{ni}", ldata)
-            lobj.parent = parent_obj
-            lobj.matrix_local = local_mat
-            target_col.objects.link(lobj)
-            node_objs[ni] = lobj
-            _attach_bone(lobj, nd)
+            node_obj = bpy.data.objects.new(nd.name or f"Light_{ni}", ldata)
+            node_obj.parent = parent_obj
+            node_obj.matrix_local = local_mat
+            target_col.objects.link(node_obj)
+            if ld.fake or is_hidden(nd):
+                hide_object(node_obj)
+        elif len(node_meshes) == 1:
+            sm_idx, sm = node_meshes.pop()
+            node_obj = add_mesh(sm_idx, sm, nd.name or sm.name or f"Mesh_{ni}", parent_obj, local_mat)
+            deformed = sm.skinned and arm_obj is not None
+        elif ni in meshes_by_node and not node_meshes and not has_children[ni]:
             continue
-
-        node_meshes = meshes_by_node.get(ni, [])
-        if len(node_meshes) == 1:
-            sm_idx, sm = node_meshes[0]
-            if hide_additive and 0 <= sm.material_index < len(model.materials):
-                if model.materials[sm.material_index].alpha.value == "additive":
-                    continue
-            mat = built_materials[sm.material_index] if 0 <= sm.material_index < len(built_materials) else None
-            mkey = (normalize_path(model.path).lower(), sm_idx, custom_color)
-            if cache is not None and not sm.skinned and mkey in cache.meshes and cache.meshes[mkey].name in bpy.data.meshes:
-                bmesh = cache.meshes[mkey]
-            else:
-                bmesh = _create_blender_mesh(sm, sm.name or nd.name or f"Mesh_{sm_idx}", mat, settings.scale)
-                if cache is not None and not sm.skinned:
-                    cache.meshes[mkey] = bmesh
-
-            mobj = bpy.data.objects.new(nd.name or sm.name or f"Mesh_{ni}", bmesh)
-            if sm.skinned and arm_obj is not None and skeleton is not None:
-                mobj.parent = arm_obj
-                mobj.matrix_local = mat4_row_to_blender(nd.world, scale=settings.scale)
-                _assign_skin_weights(mobj, sm, skeleton, arm_obj)
-                mod = mobj.modifiers.new(name="Armature", type="ARMATURE")
-                mod.object = arm_obj
-            else:
-                mobj.parent = parent_obj
-                mobj.matrix_local = local_mat
-                _attach_bone(mobj, nd)
-            if not sm.visible:
-                mobj.hide_set(True)
-                mobj.hide_render = True
-            target_col.objects.link(mobj)
-            node_objs[ni] = mobj
         else:
-            eobj = bpy.data.objects.new(nd.name or f"Node_{ni}", None)
-            eobj.empty_display_type = "PLAIN_AXES"
-            eobj.empty_display_size = 0.25 * settings.scale
-            eobj.parent = parent_obj
-            eobj.matrix_local = local_mat
-            target_col.objects.link(eobj)
-            node_objs[ni] = eobj
-            _attach_bone(eobj, nd)
+            node_obj = bpy.data.objects.new(nd.name or f"Node_{ni}", None)
+            node_obj.empty_display_type = "PLAIN_AXES"
+            node_obj.empty_display_size = 0.25 * settings.scale
+            node_obj.parent = parent_obj
+            node_obj.matrix_local = local_mat
+            target_col.objects.link(node_obj)
 
-            for sm_idx, sm in node_meshes:
-                if hide_additive and 0 <= sm.material_index < len(model.materials):
-                    if model.materials[sm.material_index].alpha.value == "additive":
-                        continue
-                mat = built_materials[sm.material_index] if 0 <= sm.material_index < len(built_materials) else None
-                mkey = (normalize_path(model.path).lower(), sm_idx, custom_color)
-                if cache is not None and not sm.skinned and mkey in cache.meshes and cache.meshes[mkey].name in bpy.data.meshes:
-                    bmesh = cache.meshes[mkey]
-                else:
-                    bmesh = _create_blender_mesh(sm, sm.name or f"Mesh_{sm_idx}", mat, settings.scale)
-                    if cache is not None and not sm.skinned:
-                        cache.meshes[mkey] = bmesh
+        node_objs[ni] = node_obj
+        if not deformed:
+            _attach_bone(node_obj, nd)
+        for sm_idx, sm in node_meshes:
+            add_mesh(sm_idx, sm, sm.name or f"SubMesh_{sm_idx}", node_obj, Matrix.Identity(4))
 
-                mobj = bpy.data.objects.new(sm.name or f"SubMesh_{sm_idx}", bmesh)
-                if sm.skinned and arm_obj is not None and skeleton is not None:
-                    mobj.parent = arm_obj
-                    mobj.matrix_local = mat4_row_to_blender(nd.world, scale=settings.scale)
-                    _assign_skin_weights(mobj, sm, skeleton, arm_obj)
-                    mod = mobj.modifiers.new(name="Armature", type="ARMATURE")
-                    mod.object = arm_obj
-                else:
-                    mobj.parent = eobj
-                if not sm.visible:
-                    mobj.hide_set(True)
-                    mobj.hide_render = True
-                target_col.objects.link(mobj)
-
-    # Also build any orphan meshes (node_index < 0)
+    # Meshes that belong to no node
     for sm_idx, sm in meshes_by_node.get(-1, []):
-        mat = built_materials[sm.material_index] if 0 <= sm.material_index < len(built_materials) else None
-        bmesh = _create_blender_mesh(sm, sm.name or f"Mesh_{sm_idx}", mat, settings.scale)
-        mobj = bpy.data.objects.new(sm.name or f"SubMesh_{sm_idx}", bmesh)
-        mobj.parent = root_obj
-        target_col.objects.link(mobj)
+        if is_wanted(sm):
+            add_mesh(sm_idx, sm, sm.name or f"SubMesh_{sm_idx}", root_obj, mat4_row_to_blender(sm.transform, scale=settings.scale))
 
     # Import associated animations onto Armature
     if settings.import_animations and arm_obj is not None and model.anim_clips:
-        # Leave the primary clip (else the first one) active, rather than whichever loaded last
-        preferred = next((c for c in model.anim_clips if c.primary), model.anim_clips[0])
-        active: Optional[bpy.types.Action] = None
-        for clip in model.anim_clips:
-            if not source.exists(clip.path):
-                continue
-            try:
-                gr2_anim = parse_gr2(source.read(clip.path))
-                for anim in gr2_anim.animations:
-                    action = build_action(
-                        arm_obj,
-                        anim,
-                        skeleton=skeleton,
-                        fps=settings.fps,
-                        scale=settings.scale,
-                        action_name=clip.name or anim.name,
-                        set_scene_range=False,
-                        # .anm loop_count: -1 loops forever, N > 0 plays N times, 0 = unspecified
-                        loop=True if clip.loop_count < 0 else (False if clip.loop_count > 0 else None),
-                    )
-                    if active is None or clip is preferred:
-                        active = action
-            except Exception as exc:
-                model.warnings.append(f"Animation {clip.path} load failed: {exc}")
-        if active is not None:
-            arm_obj.animation_data.action = active
-            if active.slots:
-                arm_obj.animation_data.action_slot = active.slots[0]
-            scene = bpy.context.scene
-            if settings.fps > 0.0:
-                fps_int = max(1, int(round(settings.fps)))
-                scene.render.fps = fps_int
-                scene.render.fps_base = fps_int / settings.fps
-            scene.frame_start = int(active.frame_start)
-            scene.frame_end = playback_end_frame(active)
+        _actions, clip_warnings = build_clips(
+            arm_obj, model.anim_clips, source, skeleton=skeleton, fps=settings.fps, scale=settings.scale
+        )
+        model.warnings.extend(clip_warnings)
 
     return root_obj

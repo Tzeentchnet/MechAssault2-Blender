@@ -13,7 +13,8 @@ from bpy.app.handlers import persistent
 
 from .animation_builder import MA2_RIG_PROP, playback_end_frame
 
-# Last action seen per rig object (by pointer), so only actual changes move the scene range
+# Last action seen per rig object, so only actual changes move the scene range. Keyed by session UID:
+# memory addresses are reused, so a new rig could pass for a deleted one.
 _last_action: Dict[int, int] = {}
 
 
@@ -28,16 +29,18 @@ def _sync_enabled() -> bool:
 def sync_scene_range(scene: bpy.types.Scene) -> bool:
     """Match `scene`'s frame range to any MA2 rig whose active action changed. Returns True if changed."""
     changed = False
+    if not bpy.data.armatures:
+        return changed  # maps hold tens of thousands of objects and no rigs; this runs on every update
     for obj in scene.objects:
         if obj.type != "ARMATURE" or not obj.get(MA2_RIG_PROP):
             continue
         adt = obj.animation_data
         action = adt.action if adt is not None else None
-        key = obj.as_pointer()
-        ptr = action.as_pointer() if action is not None else 0
+        key = obj.session_uid
+        current = action.session_uid if action is not None else 0
         previous = _last_action.get(key)
-        _last_action[key] = ptr
-        if previous is None or previous == ptr or action is None or not action.use_frame_range:
+        _last_action[key] = current
+        if previous is None or previous == current or action is None or not action.use_frame_range:
             continue  # first sight (import / file load) keeps the current range
         start = int(round(action.frame_start))
         end = playback_end_frame(action)

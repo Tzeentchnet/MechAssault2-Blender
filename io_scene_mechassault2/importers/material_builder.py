@@ -1,12 +1,12 @@
 """Blender 5.2 Material & Shader Node builders for MechAssault 2 models and terrain."""
 from __future__ import annotations
 
-from typing import Dict, Optional, Tuple
+from typing import Optional, Tuple
 
 import bpy
 
 from ..formats.map_wdf import TerrainData
-from ..formats.model import AlphaMode, MaterialDef
+from ..formats.model import AlphaMode, MaterialDef, TextureSlot
 from .texture_builder import TextureLibrary, rgba_to_blender_image
 
 
@@ -37,14 +37,17 @@ def _tex_node(
     image: bpy.types.Image,
     location: Tuple[float, float],
     uv_name: str = "UVMap",
-    mirror_u: bool = False,
-    mirror_v: bool = False,
+    slot: Optional[TextureSlot] = None,
     scale_uv: Optional[Tuple[float, float]] = None,
 ) -> bpy.types.ShaderNodeTexImage:
+    """Image Texture node on UV layer `uv_name`, honouring the tiling of `slot` if given."""
     tex = nodes.new("ShaderNodeTexImage")
     tex.image = image
     tex.location = location
-    if mirror_u or mirror_v:
+    mirror_u, mirror_v = slot.mirror if slot is not None else (False, False)
+    if mirror_u and mirror_v:
+        tex.extension = "MIRROR"
+    elif slot is not None and slot.clamp:
         tex.extension = "EXTEND"
 
     uv = nodes.new("ShaderNodeUVMap")
@@ -57,6 +60,22 @@ def _tex_node(
         mapping.inputs["Scale"].default_value = (scale_uv[0], scale_uv[1], 1.0)
         links.new(uv.outputs["UV"], mapping.inputs["Vector"])
         links.new(mapping.outputs["Vector"], tex.inputs["Vector"])
+    elif mirror_u != mirror_v:
+        # The node's extension covers both axes, so fold the mirrored one (0..1..0) and let the other repeat
+        sep = nodes.new("ShaderNodeSeparateXYZ")
+        sep.location = (location[0] - 260, location[1] - 60)
+        fold = nodes.new("ShaderNodeMath")
+        fold.operation = "PINGPONG"
+        fold.inputs[1].default_value = 1.0
+        fold.location = (location[0] - 180, location[1] - 160)
+        comb = nodes.new("ShaderNodeCombineXYZ")
+        comb.location = (location[0] - 100, location[1] - 60)
+        links.new(uv.outputs["UV"], sep.inputs["Vector"])
+        folded, plain = ("X", "Y") if mirror_u else ("Y", "X")
+        links.new(sep.outputs[folded], fold.inputs[0])
+        links.new(fold.outputs["Value"], comb.inputs[folded])
+        links.new(sep.outputs[plain], comb.inputs[plain])
+        links.new(comb.outputs["Vector"], tex.inputs["Vector"])
     else:
         links.new(uv.outputs["UV"], tex.inputs["Vector"])
     return tex
@@ -116,12 +135,7 @@ def build_model_material(
 
     base_tex_node = None
     if base_img is not None:
-        base_tex_node = _tex_node(
-            nodes, links, base_img, (-450, 220),
-            uv_name="UVMap",
-            mirror_u=mat_def.mirror_u,
-            mirror_v=mat_def.mirror_v,
-        )
+        base_tex_node = _tex_node(nodes, links, base_img, (-450, 220), slot=base_slot)
         color_socket = base_tex_node.outputs["Color"]
         alpha_socket = base_tex_node.outputs["Alpha"]
     else:
@@ -133,21 +147,23 @@ def build_model_material(
 
     # Detail texture blend (material_detail / material_complex)
     if detail_img is not None:
-        det_node = _tex_node(nodes, links, detail_img, (-450, -100), uv_name="UVMap_1")
+        det_node = _tex_node(nodes, links, detail_img, (-450, -100), uv_name="UVMap_1", slot=detail_slot)
+        det_socket = det_node.outputs["Color"]
         level = mat_def.detail_level if mat_def.detail_level >= 0.0 else 0.5
-        if mat_def.detail_blend == "alphablend":
-            _m, fac, in_a, in_b, out_r = new_mix_rgba(nodes, "MIX", (-160, 140))
-            fac.default_value = min(1.0, max(0.0, level))
-            links.new(color_socket, in_a)
-            links.new(det_node.outputs["Color"], in_b)
-            color_socket = out_r
-        else:
-            # modulate / modulate2x
-            _m, fac, in_a, in_b, out_r = new_mix_rgba(nodes, "MULTIPLY", (-160, 140))
-            fac.default_value = min(1.0, max(0.0, level))
-            links.new(color_socket, in_a)
-            links.new(det_node.outputs["Color"], in_b)
-            color_socket = out_r
+        if mat_def.detail_blend.endswith("2x"):
+            # The game doubles display-space values; Blender mixes linear ones. Mid grey then stays neutral.
+            twice = nodes.new("ShaderNodeVectorMath")
+            twice.operation = "SCALE"
+            twice.location = (-300, -100)
+            twice.inputs["Scale"].default_value = 2.0 ** 2.2
+            links.new(det_socket, twice.inputs[0])
+            det_socket = twice.outputs["Vector"]
+        blend_type = {"alphablend": "MIX", "additive2x": "ADD"}.get(mat_def.detail_blend, "MULTIPLY")
+        _m, fac, in_a, in_b, out_r = new_mix_rgba(nodes, blend_type, (-160, 140))
+        fac.default_value = min(1.0, max(0.0, level))
+        links.new(color_socket, in_a)
+        links.new(det_socket, in_b)
+        color_socket = out_r
 
     # Multiply diffuse constant when textured
     if base_img is not None and diff_rgba[:3] != (1.0, 1.0, 1.0):
@@ -227,7 +243,7 @@ def build_model_material(
     # Complex / ColorShift emission & spec & tint
     emission_socket = None
     if multi_img is not None:
-        multi_node = _tex_node(nodes, links, multi_img, (-450, -400), uv_name="UVMap")
+        multi_node = _tex_node(nodes, links, multi_img, (-450, -400), slot=multi_slot)
         sep = nodes.new("ShaderNodeSeparateColor")
         sep.location = (-180, -400)
         links.new(multi_node.outputs["Color"], sep.inputs["Color"])
@@ -295,7 +311,7 @@ def build_model_material(
 
     # Normal map
     if norm_img is not None:
-        ntex = _tex_node(nodes, links, norm_img, (-450, -700), uv_name="UVMap")
+        ntex = _tex_node(nodes, links, norm_img, (-450, -700), slot=norm_slot)
         nmap = nodes.new("ShaderNodeNormalMap")
         nmap.uv_map = "UVMap"
         nmap.location = (40, -700)

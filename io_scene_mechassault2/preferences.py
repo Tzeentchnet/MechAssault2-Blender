@@ -5,6 +5,13 @@ import bpy
 from bpy.props import BoolProperty, FloatProperty, StringProperty
 
 
+def _on_import_default_changed(self, context: bpy.types.Context) -> None:
+    from .operators import apply_browser_defaults
+
+    for scene in bpy.data.scenes:
+        apply_browser_defaults(scene, overwrite=True)
+
+
 class MA2AddonPreferences(bpy.types.AddonPreferences):
     bl_idname = __package__
 
@@ -16,15 +23,17 @@ class MA2AddonPreferences(bpy.types.AddonPreferences):
     )
     default_scale: FloatProperty(
         name="Default Scale",
-        description="Default world scale multiplier on import",
+        description="Scale the import dialogs and the sidebar browser start with",
         default=1.0,
         min=0.001,
         max=1000.0,
+        update=_on_import_default_changed,
     )
     pack_textures: BoolProperty(
         name="Pack Decoded Textures",
-        description="Pack decoded MGIc textures into the .blend file automatically",
+        description="Whether the import dialogs and the sidebar browser start with Pack Textures on",
         default=True,
+        update=_on_import_default_changed,
     )
 
     sync_scene_range: BoolProperty(
